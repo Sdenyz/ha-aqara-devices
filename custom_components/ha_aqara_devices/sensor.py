@@ -4,6 +4,7 @@ import logging
 from typing import Any, Dict
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import (
@@ -11,7 +12,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 
-from .child_devices import CHILD_SENSOR_PLATFORM
+from .child_devices import CHILD_SENSOR_PLATFORM, parse_monitoring_value
 from .const import (
     A100_DEVICE_LABEL,
     A100_MODEL,
@@ -440,6 +441,8 @@ class AqaraGenericChildSensor(CoordinatorEntity, SensorEntity):
         self._attr_native_unit_of_measurement = spec.get("unit")
         self._attr_suggested_display_precision = spec.get("suggested_display_precision")
         self._attr_entity_registry_enabled_default = spec.get("enabled_default", False)
+        if spec.get("diagnostic"):
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
         device_class = spec.get("device_class")
         if device_class:
@@ -464,6 +467,14 @@ class AqaraGenericChildSensor(CoordinatorEntity, SensorEntity):
         }
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attributes = dict(self._attr_extra_state_attributes)
+        if self._spec.get("poll_when_connected"):
+            attributes.pop("parent_did", None)
+            attributes["last_successful_cloud_read"] = (self.coordinator.data or {}).get("last_successful_cloud_read")
+        return attributes
+
+    @property
     def device_info(self):
         firmware_version = self._spec.get("firmware_version")
         return build_child_device_info(
@@ -480,6 +491,10 @@ class AqaraGenericChildSensor(CoordinatorEntity, SensorEntity):
         raw = data.get(self._resource_id)
         if raw is None:
             return None
+        if (bounds := self._spec.get("value_bounds")) is not None:
+            raw = parse_monitoring_value(raw, bounds)
+            if raw is None:
+                return None
         value = self._value_map.get(str(raw), raw)
         if self._scale is None:
             return value

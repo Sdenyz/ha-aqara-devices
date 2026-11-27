@@ -28,8 +28,9 @@ def build_child_device_info(
         "model": model or "Aqara child device",
         "name": device_name or model or did,
         "model_id": model or did,
-        "via_device": (DOMAIN, parent_did),
     }
+    if parent_did:
+        info["via_device"] = (DOMAIN, parent_did)
     if firmware_version:
         info["sw_version"] = firmware_version
     return info

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 import logging
 from typing import Any, Awaitable, Callable
@@ -16,12 +16,15 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.helpers.typing import ConfigType
 
 from .child_devices import (
+    MONITORING_RESOURCES,
+    VIRTUAL_CURTAIN_MODEL,
     build_child_active_subscriptions,
     build_child_entity_specs,
     child_enabled_resource_ids,
     child_polling_required_dids,
     child_resource_spec_maps,
     child_specs_by_did,
+    validate_monitoring_values,
 )
 from .const import (
     A100_PRO_MODELS,
@@ -43,6 +46,7 @@ from .const import (
     G4_MODELS,
     G3_MODELS,
     M100_MODELS,
+    M1S_CN_MODEL,
     M200_MODELS,
     M3_MODELS,
     PLATFORMS,
@@ -108,7 +112,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 def _build_resilient_update(
     fetch_method: Callable[[], Awaitable[dict[str, Any]]],
-    did: str,
     label: str,
     unavailable_after_failures: int,
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
@@ -125,15 +128,14 @@ def _build_resilient_update(
             state["failures"] += 1
             if state["last_data"] is not None and state["failures"] < unavailable_after_failures:
                 _LOGGER.warning(
-                    "Aqara %s update failed for %s (%s/%s), keeping last known state: %s",
+                    "Aqara %s update failed (%s/%s, %s); retaining last known state",
                     label,
-                    did,
                     state["failures"],
                     unavailable_after_failures,
-                    err,
+                    type(err).__name__,
                 )
                 return state["last_data"]
-            raise UpdateFailed(str(err)) from err
+            raise UpdateFailed(f"Aqara {label} update failed ({type(err).__name__})") from None
 
         state["last_data"] = data
         state["failures"] = 0
@@ -156,7 +158,6 @@ def _create_resilient_coordinator(
         name=f"{DOMAIN}-{label}-{did}",
         update_method=_build_resilient_update(
             fetch_method,
-            did,
             label,
             unavailable_after_failures,
         ),
@@ -180,12 +181,7 @@ async def _async_refresh_coordinators_after_setup(
         try:
             await coordinator.async_request_refresh()
         except Exception as err:
-            _LOGGER.debug(
-                "Delayed Aqara %s refresh failed for %s: %s",
-                label,
-                coordinator.name,
-                err,
-            )
+            _LOGGER.debug("Delayed Aqara %s refresh failed (%s)", label, type(err).__name__)
 
 
 def _setup_device_state_coordinators(
@@ -314,6 +310,16 @@ def _setup_u200_coordinators(
     return coordinators
 
 
+async def _fetch_child_state(api, did: str, resource_ids: list[str], specs: list[dict[str, Any]]) -> dict:
+    values = await api.get_resource_values(did, resource_ids)
+    if not resource_ids or not any(spec.get("poll_when_connected") for spec in specs):
+        return values
+    validated = validate_monitoring_values(values, specs)
+    if not validated:
+        raise UpdateFailed("Aqara device returned no valid monitored values")
+    return {**validated, "last_successful_cloud_read": datetime.now(UTC).isoformat()}
+
+
 def _setup_child_coordinators(
     hass: HomeAssistant,
     api,
@@ -330,9 +336,9 @@ def _setup_child_coordinators(
             hass,
             did,
             "child-state",
-            partial(api.get_resource_values, did, resource_ids),
+            partial(_fetch_child_state, api, did, resource_ids, specs),
             BRIDGE_SANITY_INTERVAL_SECONDS,
-            BRIDGE_UNAVAILABLE_AFTER_FAILURES,
+            1 if any(spec.get("poll_when_connected") for spec in specs) else BRIDGE_UNAVAILABLE_AFTER_FAILURES,
         )
     return coordinators, resource_ids_by_did
 
@@ -400,20 +406,20 @@ def _flatten_aqara_items(data: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _normalize_child_device(raw: dict[str, Any], fallback_parent_did: str | None = None) -> dict[str, Any] | None:
+def _normalize_child_device(
+    raw: dict[str, Any],
+    fallback_parent_did: str | None = None,
+    *,
+    allow_missing_parent: bool = False,
+) -> dict[str, Any] | None:
     did = str(_first_aqara_value(raw, ("did", "deviceId", "subjectId")) or "").strip()
     parent_did = str(_first_aqara_value(raw, ("parentDid", "parentDeviceId", "gatewayDid")) or fallback_parent_did or "").strip()
     model = str(_first_aqara_value(raw, ("model", "modelId", "modelID", "deviceModel", "modelName")) or "").strip()
-    if not did or not parent_did:
-        _LOGGER.debug(
-            "Ignoring Aqara child device with missing identifiers: did=%s parentDid=%s raw=%s",
-            did,
-            parent_did,
-            raw,
-        )
+    if not did or (not parent_did and not allow_missing_parent):
+        _LOGGER.debug("Ignoring Aqara child device with missing identifiers")
         return None
     if did == parent_did:
-        _LOGGER.debug("Ignoring Aqara child device with matching did and parentDid: %s", raw)
+        _LOGGER.debug("Ignoring Aqara child device with matching child and parent identifiers")
         return None
 
     device_name = str(
@@ -453,7 +459,7 @@ async def _discover_child_devices(api, parent_devices: list[dict[str, Any]], all
     parent_dids = {str(device.get("did") or "").strip() for device in parent_devices if device.get("did")}
 
     for device in all_devices:
-        parent_did = str(device.get("parentDid") or "").strip()
+        parent_did = str(_first_aqara_value(device, ("parentDid", "parentDeviceId", "gatewayDid")) or "").strip()
         if not parent_did or parent_did not in parent_dids:
             continue
         child = _normalize_child_device(device)
@@ -466,52 +472,74 @@ async def _discover_child_devices(api, parent_devices: list[dict[str, Any]], all
             continue
         try:
             data = await api.query_device_sub_info(parent_did)
-        except Exception as err:
-            _LOGGER.debug("Failed to query Aqara child devices for parent %s: %s", parent_did, err)
+        except Exception:
+            _LOGGER.debug("Failed to query Aqara child devices")
             continue
-        if str(data.get("code")) != "0":
-            _LOGGER.debug("Aqara child device query failed for parent %s: %s", parent_did, data)
+        if not isinstance(data, dict) or str(data.get("code")) != "0":
+            _LOGGER.debug("Aqara child device query failed")
             continue
-        _LOGGER.debug("Aqara child device payload for parent %s: %s", parent_did, data.get("result"))
         for raw_child in _flatten_aqara_items(data):
             child = _normalize_child_device(raw_child, parent_did)
             if child is not None:
                 children_by_did[child["did"]] = _merge_child_device(children_by_did.get(child["did"]), child)
+
+    # The account-level device list can identify supported models even when
+    # the Aqara child query is incomplete or unavailable.
+    for device in all_devices:
+        model = str(_first_aqara_value(device, ("model", "modelId", "modelID", "deviceModel", "modelName")) or "").strip()
+        if model not in MONITORING_RESOURCES or model == M1S_CN_MODEL:
+            continue
+        child = _normalize_child_device(device, allow_missing_parent=True)
+        if child is not None:
+            children_by_did.setdefault(child["did"], child)
 
     return list(children_by_did.values())
 
 
 async def _query_child_resource_info(api, child_devices: list[dict[str, Any]]) -> dict[str, Any]:
     resource_info: dict[str, Any] = {}
-    models = sorted({str(device.get("model") or "").strip() for device in child_devices if device.get("model")})
-    for model in models:
+    models = {str(device.get("model") or "").strip() for device in child_devices}
+    models -= MONITORING_RESOURCES.keys() | {"", VIRTUAL_CURTAIN_MODEL}
+    for model in sorted(models):
         try:
             data = await api.query_resource_info(model)
-        except Exception as err:
-            _LOGGER.debug("Failed to query Aqara child resource info for model %s: %s", model, err)
+        except Exception:
+            _LOGGER.debug("Failed to query Aqara child resource info for model %s", model)
             continue
-        if str(data.get("code")) != "0":
-            _LOGGER.debug("Aqara child resource info query failed for model %s: %s", model, data)
+        if not isinstance(data, dict) or str(data.get("code")) != "0":
+            _LOGGER.debug("Aqara resource catalog unavailable for model %s", model)
             continue
         resource_info[model] = data.get("result")
-        _LOGGER.debug("Aqara child resource info for model %s: %s", model, data.get("result"))
     return resource_info
 
 
 def _group_child_devices_by_parent(child_devices: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for child in child_devices:
-        grouped.setdefault(str(child["parentDid"]), []).append(child)
+        if parent_did := child.get("parentDid"):
+            grouped.setdefault(str(parent_did), []).append(child)
     return grouped
 
 
-def _register_child_devices(hass: HomeAssistant, entry: ConfigEntry, child_devices: list[dict[str, Any]]) -> None:
+def _register_child_devices(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    child_devices: list[dict[str, Any]],
+    independently_supported_dids: set[str],
+) -> None:
     device_registry = dr.async_get(hass)
     for child in child_devices:
         did = str(child.get("did") or "").strip()
         parent_did = str(child.get("parentDid") or "").strip()
-        if not did or not parent_did:
-            _LOGGER.debug("Skipping Aqara child registry entry with missing did or parentDid: %s", child)
+        if not did or not parent_did or child.get("model") == VIRTUAL_CURTAIN_MODEL:
+            continue
+
+        if did in independently_supported_dids:
+            device_registry.async_get_or_create(
+                config_entry_id=entry.entry_id,
+                identifiers={(DOMAIN, did)},
+                via_device=(DOMAIN, parent_did),
+            )
             continue
 
         device_registry.async_get_or_create(
@@ -523,13 +551,6 @@ def _register_child_devices(hass: HomeAssistant, entry: ConfigEntry, child_devic
             model_id=str(child.get("model") or did),
             sw_version=None if child.get("firmwareVersion") is None else str(child.get("firmwareVersion")),
             via_device=(DOMAIN, parent_did),
-        )
-        _LOGGER.debug(
-            "Registered Aqara child device: did=%s parentDid=%s model=%s name=%s",
-            did,
-            parent_did,
-            child.get("model"),
-            child.get("deviceName"),
         )
 
 
@@ -568,10 +589,9 @@ async def _async_start_bridge_with_retry(entry: ConfigEntry, bridge_manager) -> 
         except Exception as err:
             await bridge_manager.async_stop()
             _LOGGER.warning(
-                "Aqara bridge is not ready for %s; retrying in %s seconds: %s",
-                entry.title,
+                "Aqara bridge is not ready (%s); retrying in %s seconds",
+                type(err).__name__,
                 delay,
-                err,
             )
             await asyncio.sleep(delay)
             delay = min(delay * 2, BRIDGE_START_RETRY_MAX_SECONDS)
@@ -638,6 +658,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         g4_doorbells = [device for device in devices if device.get("model") in G4_MODELS]
         hubs_m3 = [device for device in devices if device.get("model") in M3_MODELS]
         hubs_m100 = [device for device in devices if device.get("model") in M100_MODELS]
+        hubs_m1s = [device for device in devices if device.get("model") == M1S_CN_MODEL and device.get("did")]
         hubs_m200 = [device for device in devices if device.get("model") in M200_MODELS]
         a100_pro_locks = [device for device in devices if device.get("model") in A100_PRO_MODELS]
         acn002_locks = [device for device in devices if device.get("model") in ACN002_MODELS]
@@ -657,10 +678,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             *hubs_m3,
             *hubs_m100,
             *hubs_m200,
+            *hubs_m1s,
         ]
         child_devices = await _discover_child_devices(api, hub_parent_devices, devices)
         child_devices_by_parent = _group_child_devices_by_parent(child_devices)
-        child_resource_info = await _query_child_resource_info(api, child_devices)
         supported_dids = {
             str(device.get("did") or "")
             for device in (
@@ -671,6 +692,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 + hubs_m3
                 + hubs_m100
                 + hubs_m200
+                + hubs_m1s
                 + a100_pro_locks
                 + acn002_locks
                 + presence_devices
@@ -678,7 +700,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             if device.get("did")
         }
-        child_entity_specs = build_child_entity_specs(child_devices, child_resource_info, supported_dids)
+        generic_devices = [
+            device for device in child_devices if device["did"] not in supported_dids
+        ]
+        monitored_devices = [*generic_devices, *hubs_m1s]
+        child_resource_info = await _query_child_resource_info(api, generic_devices)
+        child_entity_specs = build_child_entity_specs(monitored_devices, child_resource_info)
         child_resource_specs = child_resource_spec_maps(child_entity_specs)
 
         if (
@@ -689,13 +716,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             and not hubs_m3
             and not hubs_m100
             and not hubs_m200
+            and not hubs_m1s
             and not a100_pro_locks
             and not acn002_locks
             and not presence_devices
             and not u200_locks
+            and not child_entity_specs
         ):
             raise ConfigEntryNotReady(
-                "No Aqara G2H Pro, G3, G410, G4, M3, M100, M200, A100, A100 Pro, ACN002, FP2, FP300, or U200 devices found"
+                "No Aqara G2H Pro, G3, G410, G4, M3, M100, M200, M1S China, A100, A100 Pro, ACN002, FP2, FP300, or U200 devices found"
             )
 
     except (ConfigEntryAuthFailed, AqaraAuthError) as err:
@@ -705,7 +734,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except ConfigEntryNotReady:
         raise
     except Exception as e:
-        raise ConfigEntryNotReady(f"Aqara setup not ready: {e}") from e
+        raise ConfigEntryNotReady(f"Aqara setup not ready ({type(e).__name__})") from None
 
     camera_coordinators = _setup_device_state_coordinators(hass, api, cameras, "camera-state", G3_STATE_SPECS)
     g2h_pro_coordinators = _setup_device_state_coordinators(
@@ -774,6 +803,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "hubs_m3": hubs_m3,
         "hubs_m100": hubs_m100,
         "hubs_m200": hubs_m200,
+        "hubs_m1s": hubs_m1s,
         "a100_pro_locks": a100_pro_locks,
         "acn002_locks": acn002_locks,
         "presence_devices": presence_devices,
@@ -833,7 +863,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id, None)
         raise
 
-    _register_child_devices(hass, entry, child_devices)
+    _register_child_devices(hass, entry, child_devices, supported_dids)
 
     enabled_unique_ids = _enabled_unique_ids_for_entry(hass, entry)
     known_unique_ids = _known_unique_ids_for_entry(hass, entry)
@@ -886,7 +916,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         a100_pro_locks,
         acn002_locks,
         presence_devices,
-        child_devices,
+        monitored_devices,
         camera_coordinators,
         g2h_pro_coordinators,
         g410_coordinators,
@@ -926,8 +956,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         total_resources,
     )
     _LOGGER.debug(
-        "Aqara child resources requiring polling fallback: %s",
-        sorted(child_polling_dids),
+        "Aqara child devices with continuing polling: %s",
+        len(child_polling_dids),
     )
 
     return True

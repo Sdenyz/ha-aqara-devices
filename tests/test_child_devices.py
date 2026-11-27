@@ -318,3 +318,41 @@ class ChildSubscriptionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelCatalogValidationTests(unittest.TestCase):
+    def test_rejects_unrelated_catalog_and_item_models(self):
+        model = "fixture.model"
+        child = {"did": "fixture-child", "parentDid": "fixture-hub", "model": model}
+        resource = {"resourceId": "fixture.resource", "access": 3, "model": model}
+        self.assertEqual(child_devices.build_child_entity_specs([child], {
+            model: {"model": "unrelated.model", "resources": [resource]},
+        }), [])
+        specs = child_devices.build_child_entity_specs([child], {model: [
+            {**resource, "model": "unrelated.model"},
+            resource, resource,
+        ]})
+        self.assertEqual([spec["resource_id"] for spec in specs], ["fixture.resource"])
+
+    def test_leak_monitoring_does_not_infer_dry_from_invalid_raw_data(self):
+        parse = child_devices.parse_monitoring_value
+        for invalid in (None, "", "False", True, [], -1, 2, 1.0):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(parse(invalid, (0, 1)))
+        self.assertEqual([parse(raw, (0, 1)) for raw in ("0", "1", "0")], [0, 1, 0])
+
+    def test_leak_diagnostics_ignore_writable_catalog_flags(self):
+        model = "lumi.sensor_wleak.aq1"
+        child = {"did": "fixture-leak", "parentDid": "fixture-hub", "model": model}
+        specs = child_devices.build_child_entity_specs([child], {model: [
+            {"resourceId": "3.1.85", "access": 3, "enums": ""},
+            {"resourceId": "8.0.2008", "access": 7},
+        ]})
+        by_id = {spec["resource_id"]: spec for spec in specs}
+        self.assertEqual(by_id["3.1.85"]["device_class"], "moisture")
+        voltage = by_id["8.0.2008"]
+        self.assertAlmostEqual(3045 * voltage["scale"], 3.045)
+        self.assertEqual(voltage["unit"], "V")
+        self.assertFalse(voltage["writable"])
+        self.assertEqual(by_id["8.0.2007"]["value_bounds"], (0, 255))
+        self.assertEqual(by_id["8.0.9001"]["device_class"], "battery")

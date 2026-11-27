@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 DOMAIN = "ha_aqara_devices"
-PLATFORMS: list[str] = ["switch", "button", "binary_sensor", "number", "sensor", "select", "lock", "event", "camera"]
+PLATFORMS: list[str] = ["switch", "button", "binary_sensor", "number", "sensor", "select", "lock", "event", "camera", "light", "cover"]
 
 CONF_BRIDGE_URL = "bridge_url"
 CONF_BRIDGE_TOKEN = "bridge_token"
@@ -60,6 +60,7 @@ G410_AGL006_MODEL = "lumi.camera.agl006"
 G410_MODELS = {G410_ACN017_MODEL, G410_AGL006_MODEL}
 M3_MODELS = {"lumi.gateway.acn012", "lumi.gateway.agl004"}
 M100_MODELS = {"lumi.gateway.agl008", "lumi.gateway.agl010"}
+M1S_CN_MODEL = "lumi.gateway.acn004"
 M200_MODELS = {"lumi.gateway.agl011"}
 A100_PRO_MODELS = {A100_MODEL, A100_PRO_MODEL}
 ACN002_MODELS = {ACN002_MODEL}
