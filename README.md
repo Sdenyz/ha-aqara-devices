@@ -185,3 +185,5 @@ Thanks also to Aqara support for their help and information; this project is com
 ## Missing translation
 
 Want to see your language? Open an issue or submit a PR with new entries under `custom_components/ha_aqara_devices/translations/`.
+
+Development and hardware acceptance for the fork are documented in [HA08 Aqara Devices Extended](docs/ha08-aqara-devices-extended.md).
