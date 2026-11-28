@@ -356,3 +356,13 @@ class ModelCatalogValidationTests(unittest.TestCase):
         self.assertFalse(voltage["writable"])
         self.assertEqual(by_id["8.0.2007"]["value_bounds"], (0, 255))
         self.assertEqual(by_id["8.0.9001"]["device_class"], "battery")
+
+
+def test_alarm_only_registry_entity_retains_moisture_subscription():
+    did = "fixture-leak"
+    specs = child_devices.build_child_entity_specs([
+        {"did": did, "parentDid": "fixture-hub", "model": child_devices.LEAK_MODEL}
+    ], {})
+    enabled = {f"{did}_child_3.1.85_unresolved"}
+    assert child_devices.child_enabled_resource_ids(enabled, specs) == ["3.1.85"]
+    assert child_devices.build_child_active_subscriptions(enabled, specs)[0]["resourceIds"] == ["3.1.85"]

@@ -53,7 +53,7 @@ async def main():
     ))
     assert selector(["cover_stop"]) == ["cover_stop"]
     assert OptionsFlowHandler()
-    assert AwesomeVersion("1.5.3-dev.2") > AwesomeVersion("1.5.2")
+    assert AwesomeVersion("1.5.3-dev.3") > AwesomeVersion("1.5.2")
     api.res_write.assert_not_awaited()
     print(f"Home Assistant {__version__}: platform features, poll, options validation and no startup writes passed")
 

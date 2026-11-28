@@ -525,6 +525,8 @@ def _register_child_devices(
     child_devices: list[dict[str, Any]],
     independently_supported_dids: set[str],
 ) -> None:
+    from .device_info import build_child_device_info, device_parent_fields
+
     device_registry = dr.async_get(hass)
     for child in child_devices:
         did = str(child.get("did") or "").strip()
@@ -532,23 +534,23 @@ def _register_child_devices(
         if not did or not parent_did or child.get("model") == VIRTUAL_CURTAIN_MODEL:
             continue
 
+        parent_fields = device_parent_fields(device_registry, entry.entry_id, parent_did)
         if did in independently_supported_dids:
             device_registry.async_get_or_create(
                 config_entry_id=entry.entry_id,
                 identifiers={(DOMAIN, did)},
-                via_device=(DOMAIN, parent_did),
+                **parent_fields,
             )
             continue
 
         device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
-            identifiers={(DOMAIN, did)},
-            manufacturer="Aqara",
-            name=str(child.get("deviceName") or did),
-            model=str(child.get("model") or "Aqara child device"),
-            model_id=str(child.get("model") or did),
-            sw_version=None if child.get("firmwareVersion") is None else str(child.get("firmwareVersion")),
-            via_device=(DOMAIN, parent_did),
+            **build_child_device_info(
+                did, "", str(child.get("deviceName") or did),
+                str(child.get("model") or ""),
+                None if child.get("firmwareVersion") is None else str(child["firmwareVersion"]),
+            ),
+            **parent_fields,
         )
 
 

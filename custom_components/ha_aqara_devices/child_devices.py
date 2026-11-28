@@ -76,6 +76,7 @@ SMOKE_SENSOR_RESOURCE_SPEC_OVERRIDES = {
 
 LEAK_MODEL = "lumi.sensor_wleak.aq1"
 LEAK_STATUS = "3.1.85"
+UNRESOLVED_LEAK_SUFFIX = "_unresolved"
 
 
 # Confirmed reads for these models do not depend on the dynamic catalog's access flags.
@@ -503,7 +504,12 @@ def child_enabled_resource_ids(
         if reportable is not None and bool(spec.get("reportable")) != reportable:
             continue
         unique_id = str(spec.get("unique_id") or "")
-        if spec.get("internal") or unique_id in enabled_unique_ids or (
+        alarm_enabled = (
+            spec.get("model") == LEAK_MODEL
+            and spec.get("resource_id") == LEAK_STATUS
+            and f"{unique_id}{UNRESOLVED_LEAK_SUFFIX}" in enabled_unique_ids
+        )
+        if spec.get("internal") or unique_id in enabled_unique_ids or alarm_enabled or (
             known_unique_ids is not None
             and spec.get("enabled_default", False)
             and unique_id not in known_unique_ids

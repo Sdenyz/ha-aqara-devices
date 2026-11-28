@@ -188,6 +188,7 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.actuators"),
             importlib.import_module(f"{PACKAGE}.siren"),
             importlib.import_module(f"{PACKAGE}.diagnostics"),
+            importlib.import_module(f"{PACKAGE}.leaks"),
         )
     return modules
 
@@ -209,6 +210,7 @@ def _import_test_modules():
     actuators_module,
     siren_module,
     diagnostics_module,
+    leaks_module,
 ) = _import_test_modules()
 
 
@@ -1431,3 +1433,49 @@ class ProductionReliabilityTests(unittest.IsolatedAsyncioTestCase):
             await manager._stream_events()
         self.assertIsNotNone(manager._last_stream_frame)
         manager._apply_events.assert_not_called()
+
+    async def test_cached_cloud_dry_after_wet_does_not_close_alarm(self):
+        api = SimpleNamespace(get_resource_values=AsyncMock(return_value={"3.1.85": 0, "8.0.2008": 3045}))
+        coordinator, manager = LeakReconciliationTests().setup_leak(api)
+        coordinator.leak_journal = leaks_module.LeakJournal(Mock())
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}
+        ])
+        state = await coordinator._async_update_data()
+        self.assertEqual(state["3.1.85"], 1)
+        self.assertTrue(coordinator.leak_journal.unresolved("fixture-leak"))
+        coordinator.data = {}
+        restored = await coordinator._async_update_data()
+        self.assertNotIn("3.1.85", restored)
+        self.assertTrue(coordinator.leak_journal.unresolved("fixture-leak"))
+
+    async def test_light_and_playback_share_one_device_transaction(self):
+        controller, api = CommissionedActuatorTests().actuator(
+            actuators_module.M1S_CN_MODEL, "alarm_play"
+        )
+        sent_light = asyncio.Event()
+        release_light = asyncio.Event()
+        status = actuators_module.LIGHT_STATUS
+
+        async def read(_did, resources):
+            if tuple(resources) == (status,):
+                return {status: int(release_light.is_set())}
+            return {"14.1.85": 0, "14.1.1000": 5, "14.1.113": 1, "14.1.111": 0, "14.2.111": 0, "14.3.111": 0}
+
+        async def write(payload, **_kwargs):
+            if status in payload["data"]:
+                sent_light.set()
+                await release_light.wait()
+            return {"code": 0}
+
+        api.get_resource_values.side_effect = read
+        api.res_write.side_effect = write
+        light = asyncio.create_task(controller.set_light({status: 1}))
+        await sent_light.wait()
+        alarm = asyncio.create_task(controller.play("alarm"))
+        await asyncio.sleep(0)
+        api.res_write.assert_awaited_once()
+        release_light.set()
+        await asyncio.gather(light, alarm)
+        self.assertEqual([call.args[0]["data"] for call in api.res_write.await_args_list], [{status: 1}, {"14.1.111": 1}])
+        self.assertEqual(controller.command_outcome, "accepted_unconfirmed")

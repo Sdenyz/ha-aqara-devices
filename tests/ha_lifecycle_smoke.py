@@ -1,0 +1,146 @@
+"""Exercise production setup and platform loading in an offline HA runtime."""
+import asyncio
+import logging
+from inspect import signature
+from pathlib import Path
+from contextlib import asynccontextmanager
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from homeassistant.core import HomeAssistant
+from homeassistant import loader
+from homeassistant.bootstrap import async_from_config_dict
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.const import __version__
+from homeassistant.helpers import device_registry, entity_registry
+
+from custom_components import ha_aqara_devices as integration
+from custom_components.ha_aqara_devices import api as api_module
+
+
+def device(did, model, parent=None):
+    return {"did": did, "model": model, "deviceName": did, **({"parentDid": parent} if parent else {})}
+
+
+DEVICES = [
+    device("fixture-hub", "lumi.gateway.acn004"),
+    *(device(f"fixture-leak-{i}", "lumi.sensor_wleak.aq1", "fixture-hub") for i in range(8)),
+    *(device(f"fixture-curtain-{i}", "lumi.curtain.acn04", "fixture-hub") for i in range(2)),
+    device("fixture-lock", "aqara.lock.acn001"),
+    device("fixture-group", "app.group.curtain", "fixture-hub"),
+]
+
+
+class Bridge:
+    @asynccontextmanager
+    async def get(self, url, **_kwargs):
+        async def frames():
+            yield b'event: heartbeat\n'
+            yield b': keepalive\n'
+            yield b'\n'
+            await asyncio.Future()
+
+        yield SimpleNamespace(
+            status=200, content=frames(),
+            json=AsyncMock(return_value={"status": "up", "rocketmqStarted": True}),
+        )
+
+
+async def until(condition):
+    async with asyncio.timeout(20):
+        while not condition():
+            await asyncio.sleep(0.02)
+
+
+async def main():
+    logging.basicConfig(level=logging.WARNING)
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / "custom_components").symlink_to(
+            Path(__file__).resolve().parents[1] / "custom_components", target_is_directory=True
+        )
+        hass = HomeAssistant(directory)
+        hass.config.skip_pip = True
+        loader.async_setup(hass)
+        await async_from_config_dict({}, hass)
+        records = SimpleNamespace(
+            ensure_valid_access_token=AsyncMock(),
+            get_devices=AsyncMock(return_value=DEVICES),
+            query_device_sub_info=AsyncMock(return_value={"code": 0, "result": DEVICES[1:-2]}),
+            get_resource_values=AsyncMock(side_effect=lambda _did, resources: {key: 0 for key in resources}),
+            get_device_states=AsyncMock(return_value={"door_event": 1, "lock_status": 1}),
+            subscribe_resources=AsyncMock(return_value={"code": 0}),
+            unsubscribe_resources=AsyncMock(return_value={"code": 0}),
+            res_write=AsyncMock(), last_request_ok=True, rate_limited=False,
+        )
+        data = dict.fromkeys(("app_id", "app_key", "key_id", "access_token", "refresh_token", "bridge_token"), "synthetic")
+        data.update(area="CN", bridge_url="http://bridge.invalid")
+        fields = dict(version=1, minor_version=1, domain=integration.DOMAIN, title="Fixture",
+                      data=data, options={}, source="user", unique_id="fixture-discovery",
+                      discovery_keys={}, subentries_data=[])
+        entry = ConfigEntry(**{key: value for key, value in fields.items() if key in signature(ConfigEntry).parameters})
+        with patch.object(api_module, "AqaraApi", return_value=records), patch.object(
+            integration, "aiohttp_client", SimpleNamespace(async_get_clientsession=lambda _hass: Bridge())
+        ):
+            await hass.config_entries.async_add(entry)
+            if entry.state is ConfigEntryState.NOT_LOADED:
+                assert await hass.config_entries.async_setup(entry.entry_id)
+            assert entry.state is ConfigEntryState.LOADED, (entry.state, getattr(entry, "reason", None))
+            registry = device_registry.async_get(hass)
+            entries = entity_registry.async_get(hass)
+            registered = device_registry.async_entries_for_config_entry(registry, entry.entry_id)
+            assert len(registered) == 12
+            by_did = {
+                did: row for row in registered for domain, did in row.identifiers if domain == integration.DOMAIN
+            }
+            leak_id = entries.async_get_entity_id("binary_sensor", integration.DOMAIN, "fixture-leak-0_child_3.1.85")
+            alert_id = entries.async_get_entity_id("binary_sensor", integration.DOMAIN, "fixture-leak-0_child_3.1.85_unresolved")
+            assert leak_id and alert_id
+            hub = by_did["fixture-hub"]
+            leak = by_did["fixture-leak-0"]
+            assert leak.via_device_id == hub.id
+            lock = by_did["fixture-lock"]
+            lock_ids = {row.unique_id for row in entity_registry.async_entries_for_device(entries, lock.id)}
+            assert "fixture-lock_door_event" in lock_ids
+            assert entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play") is None
+            runtime = hass.data[integration.DOMAIN][entry.entry_id]
+            await until(lambda: runtime["bridge_manager"].diagnostics()["sse_connected"])
+            runtime["bridge_manager"]._apply_events("batch", [
+                {"subjectId": "fixture-leak-0", "resourceId": "3.1.85",
+                 "value": 1, "time": time.time_ns() // 1_000_000},
+            ])
+            await until(lambda: hass.states.is_state(alert_id, "on"))
+
+            hass.config_entries.async_update_entry(entry, options={"commissioned_actuators": {
+                "fixture-hub": {"model": "lumi.gateway.acn004", "capabilities": ["alarm_play"]},
+            }})
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await until(lambda: entry.state is ConfigEntryState.LOADED)
+            await until(lambda: hass.states.is_state(alert_id, "on"))
+            assert entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play")
+
+            hass.config_entries.async_update_entry(entry, options={})
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await until(lambda: entry.state is ConfigEntryState.LOADED)
+            siren_id = entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play")
+            assert hass.states.get(siren_id) is None or hass.states.is_state(siren_id, "unavailable")
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            assert entry.entry_id not in hass.data[integration.DOMAIN]
+            await hass.async_stop(force=True)
+            restarted = HomeAssistant(directory)
+            restarted.config.skip_pip = True
+            loader.async_setup(restarted)
+            await async_from_config_dict({}, restarted)
+            persisted = restarted.config_entries.async_get_entry(entry.entry_id)
+            assert persisted is not None
+            if persisted.state is ConfigEntryState.NOT_LOADED:
+                assert await restarted.config_entries.async_setup(entry.entry_id)
+            await until(lambda: restarted.states.is_state(alert_id, "on"))
+            assert not restarted.states.is_state(leak_id, "on")
+            await restarted.async_stop(force=True)
+            records.res_write.assert_not_awaited()
+        print(f"Home Assistant {__version__}: offline setup, 12 devices, commissioning, reload, unload and restart passed")
+
+
+asyncio.run(main())
