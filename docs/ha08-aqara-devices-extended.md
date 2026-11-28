@@ -12,6 +12,8 @@ The generic catalog path sends an empty `resourceId` for a full-model query and 
 Upstream PR #90 covers `lumi.gateway.aeu01` and `lumi.gateway.agl002`. Its direct alarm status writes and RGB encoding are technical references. The different model IDs, access flags and firmware prevent treating those tests as proof of Chinese firmware command behavior. AqaraBridge was reviewed as a comparison for the cloud and device model. Its RocketMQ runtime and credential workflow are independent from this fork's existing bridge.
 See [upstream PR #90](https://github.com/Darkdragon14/ha-aqara-devices/pull/90), [AqaraBridge](https://github.com/HerbertGao/AqaraBridge), [Home Assistant cover developer documentation](https://developers.home-assistant.io/docs/core/entity/cover/) and [Aqara Open API documentation](https://opendoc.aqara.com/). The cloud proxy blocked the direct documentation sites. The Home Assistant cover documentation was read from its source repository and the Aqara resource evidence came from the supplied API catalog.
 
+Task 003 updates are described in the [readiness review](ha08-production-readiness.md) and [hardware acceptance checklist](ha08-hardware-acceptance.md).
+
 ## Resource and entity contract
 
 The following tables account for the 41 physical-model resource IDs supplied with the task. The IDs for inherited entities and config entries stay in their existing namespaces. New monitoring entities continue the child unique ID pattern `<did>_child_<resource-id>`, the night light uses `<did>_night_light`, the feedback cover uses `<did>_curtain_cover` and the door event uses `<did>_live_door_event`. Home Assistant assigns the actual entity IDs.
@@ -52,7 +54,7 @@ The opt-in playback and configuration entities are described in the [actuator co
 | 8.0.9001 | Low battery | Enabled diagnostic battery binary sensor |
 | 8.0.2041 | Reported model | Optional disabled diagnostic sensor |
 
-All are read-only. An invalid push value is ignored, and a partial poll with missing moisture reports unknown when wet has not already been established. An incomplete or failed read preserves a known wet state until a valid dry observation arrives. Other readings can become unavailable. This wet state is retained in memory for the running entry. None of those paths fabricates a dry transition. Link quality is unitless and battery state comprises voltage and the low-battery flag.
+All are read-only. An invalid push value is ignored, and a partial poll with missing moisture reports unknown when wet has not already been established. An incomplete or failed read preserves a known wet state until a valid dry observation arrives. Other readings can become unavailable. Task 003 stores an independent unresolved leak alarm across restart. A restored historical alarm does not restore moisture telemetry. None of those paths fabricates a dry transition. Link quality is unitless and battery state comprises voltage and the low-battery flag.
 
 ### Curtain C3 `lumi.curtain.acn04`
 
@@ -91,7 +93,7 @@ The live event emits `door_opened`, `door_closed`, `timeout_without_closing`, `k
 
 - The leak, China M1S and C3 coordinators have an independent sequential polling sweep, approximately every five minutes plus the duration of a sweep. It survives frequent SSE traffic and is canceled on entry unload. A100 family and other inherited devices retain their existing polling policy.
 - On SSE disruption the bridge manager checks consumer health and restores its subscription set before reconnecting, with exponential delay. Malformed SSE JSON is discarded. Aqara HTTP 429 responses start a per-client cooldown. The existing single-resource fallback can still expand a rejected batch into several reads.
-- Every validated wet/dry transition is published separately, including two transitions with the same timestamp in a single batch. For explicitly mapped devices, timed push samples older than a prior timed sample for that resource are discarded, and cached SSE snapshots are skipped. A cloud request preserves validated push values received after it started, while still updating its other resources. Aqara's value API supplies no comparable per-resource sample time, so a cached cloud reading returned by a later-started request can still disagree with push.
+- Every accepted wet/dry transition is published separately. A dry event with an ambiguous timestamp cannot close an unresolved wet alarm. For explicitly mapped devices, timed push samples older than a prior timed sample for that resource are discarded, and cached SSE snapshots are skipped. A cloud request preserves validated push values received after it started, while still updating its other resources. Aqara's value API supplies no comparable per-resource sample time, so a cached cloud reading returned by a later-started request can still disagree with push.
 - Use **Download diagnostics** on the integration entry. Bridge health checks, the current SSE connection state and receipt of a batch or snapshot are reported separately from the last attempted and successful cloud reads and the last valid push per monitored device. Diagnostics omit credentials, device identifiers and state values.
 - `last_successful_cloud_read` is when at least one requested resource validated. Physical freshness stays unknown because the cloud can answer from cache and a sleeping sensor can remain silent. A wet indication can remain visible during an outage, but monitoring and native safeguards are still needed.
 
@@ -189,7 +191,7 @@ AqaraBridge maps the C3 model to `14.2.85` for the 0/1/2 operation commands and 
 | Language and validation | `translations/en.json`, `translations/ru.json` add entity translations, and the existing test files add discovery, value, request, platform and recovery coverage |
 | Maintainer documentation | This document and the README link cover the HA12 contract and review, installation, acceptance and rollback |
 
-The manifest and HACS display name identify the fork as Aqara Devices Extended. The development version is `1.5.3-dev.2`, with the integration domain, existing unique IDs and upstream attribution preserved. Review this version in Draft PR #1 before any release decision.
+The manifest and HACS display name identify the fork as Aqara Devices Extended. The Task 002 review version was `1.5.3-dev.2`, with the integration domain, existing unique IDs and upstream attribution preserved. Review this version in Draft PR #1 before any release decision.
 
 Consider upstreaming the empty resource ID/model validation, strict leak telemetry and polling/reconnection fixes as small independent changes after review. Discuss the model-specific actuator contract separately with hardware evidence. Preserve the parent project's attribution and open any review request in the fork first.
 
