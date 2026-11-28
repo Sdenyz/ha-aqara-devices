@@ -681,7 +681,19 @@
         }
     },
     "options": {
+        "abort": {
+            "no_actuators": "Поддерживаемые приводы Aqara не обнаружены."
+        },
         "step": {
+            "actuators": {
+                "title": "Пусконаладка приводов",
+                "data": {"device": "Устройство"}
+            },
+            "actuator_capabilities": {
+                "title": "Пусконаладка приводов",
+                "description": "Используйте изолированное тестовое устройство. Каждый пункт разрешает неподтверждённую команду на этом устройстве. Снимите отметку, чтобы отозвать разрешение.",
+                "data": {"capabilities": "Разрешённые команды"}
+            },
             "account_bridge": {},
             "init": {
                 "title": "Aqara Devices",
@@ -689,7 +701,8 @@
                 "menu_options": {
                     "account_bridge": "Account and bridge",
                     "go2rtc": "go2rtc",
-                    "camera_streams": "Camera streams"
+                    "camera_streams": "Camera streams",
+                    "actuators": "Пусконаладка приводов"
                 }
             },
             "camera_streams": {

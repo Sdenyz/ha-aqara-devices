@@ -311,6 +311,7 @@ def _setup_u200_coordinators(
 
 def _setup_child_coordinators(
     hass: HomeAssistant,
+    entry: ConfigEntry,
     api,
     child_entity_specs: list[dict[str, Any]],
     enabled_unique_ids: set[str],
@@ -325,7 +326,7 @@ def _setup_child_coordinators(
         resource_ids_by_did[did] = resource_ids
         if any(spec.get("poll_when_connected") for spec in specs):
             coordinators[did] = MonitoredCoordinator(
-                hass, _LOGGER, f"{DOMAIN}-child-state-{did}", api, did, resource_ids, specs
+                hass, _LOGGER, f"{DOMAIN}-child-state-{did}", api, did, resource_ids, specs, entry=entry
             )
         else:
             coordinators[did] = _create_resilient_coordinator(
@@ -778,6 +779,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     known_unique_ids = _known_unique_ids_for_entry(hass, entry)
     child_coordinators, child_coordinator_resources = _setup_child_coordinators(
         hass,
+        entry,
         api,
         child_entity_specs,
         enabled_unique_ids,
@@ -789,8 +791,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not bridge_url or not bridge_token:
         raise ConfigEntryNotReady("Aqara bridge configuration missing. Update the integration options.")
 
+    from .actuators import CAPABILITIES, SETTINGS, AqaraActuator
+
+    actuators = {
+        device["did"]: AqaraActuator(api, device, entry, child_coordinators[device["did"]])
+        for device in monitored_devices
+        if device.get("model") in CAPABILITIES and device["did"] in child_coordinators
+    }
     entry_data = {
         "api": api,
+        "actuators": actuators,
         "cameras": cameras,
         "g2h_pro_cameras": g2h_pro_cameras,
         "g410_doorbells": g410_doorbells,
@@ -825,6 +835,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "bridge_manager": None,
         "bridge_task": None,
         "warmup_tasks": [],
+        "poll_task": None,
         "active_subscriptions": [],
     }
     hass.data[DOMAIN][entry.entry_id] = entry_data
@@ -869,6 +880,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         known_unique_ids,
         child_coordinator_resources,
     )
+    for did, actuator in actuators.items():
+        resources = child_coordinator_resources[did]
+        for key, setting in SETTINGS[actuator.model].items():
+            if actuator.enabled(key) and setting.resource_id not in resources:
+                resources.append(setting.resource_id)
+
     active_subscriptions = build_active_subscriptions(
         enabled_unique_ids,
         cameras,
@@ -934,10 +951,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_data["bridge_manager"] = bridge_manager
     monitored = [c for c in child_coordinators.values() if getattr(c, "independent_polling", False)]
     if monitored:
-        entry_data["warmup_tasks"].append(
-            hass.async_create_background_task(
-                poll_monitored_devices(monitored), f"{DOMAIN} independent state polling"
-            )
+        entry_data["poll_task"] = hass.async_create_background_task(
+            poll_monitored_devices(monitored), f"{DOMAIN} independent state polling"
         )
     entry_data["bridge_task"] = hass.async_create_background_task(
         _async_start_bridge_with_retry(entry, bridge_manager),
@@ -982,7 +997,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         with suppress(asyncio.CancelledError):
             await bridge_task
     warmup_tasks = [] if entry_data is None else entry_data.get("warmup_tasks", [])
-    for task in warmup_tasks:
+    poll_task = None if entry_data is None else entry_data.get("poll_task")
+    tasks = [*warmup_tasks]
+    if poll_task is not None:
+        tasks.append(poll_task)
+    for task in tasks:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task

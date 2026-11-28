@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import asyncio
+from enum import IntFlag
 import json
 from pathlib import Path
 import sys
@@ -25,6 +26,21 @@ class _EnumLikeMeta(type):
 
 class _EnumLike(metaclass=_EnumLikeMeta):
     pass
+
+
+class _CoverFeature(IntFlag):
+    OPEN = 1
+    CLOSE = 2
+    SET_POSITION = 4
+    STOP = 8
+
+
+class _SirenFeature(IntFlag):
+    TURN_ON = 1
+    TURN_OFF = 2
+    TONES = 4
+    VOLUME_SET = 8
+    DURATION = 16
 
 
 class _Entity:
@@ -111,7 +127,9 @@ def _import_test_modules():
     )
     stub("homeassistant.components.event", EventEntity=_EventEntity)
     stub("homeassistant.components.cover", CoverDeviceClass=_EnumLike,
-         CoverEntity=_Entity, CoverEntityFeature=int)
+         CoverEntity=_Entity, CoverEntityFeature=_CoverFeature, ATTR_POSITION="position")
+    stub("homeassistant.components.siren", SirenEntity=_Entity, SirenEntityFeature=_SirenFeature,
+         ATTR_DURATION="duration", ATTR_VOLUME_LEVEL="volume_level", ATTR_TONE="tone")
     stub("homeassistant.components.light", LightEntity=_Entity, ColorMode=_EnumLike,
          ATTR_BRIGHTNESS="brightness", ATTR_RGB_COLOR="rgb_color")
     stub("homeassistant.exceptions", HomeAssistantError=RuntimeError, ConfigEntryAuthFailed=RuntimeError)
@@ -167,6 +185,9 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.child_devices"),
             importlib.import_module(f"{PACKAGE}.light"),
             importlib.import_module(f"{PACKAGE}.monitored"),
+            importlib.import_module(f"{PACKAGE}.actuators"),
+            importlib.import_module(f"{PACKAGE}.siren"),
+            importlib.import_module(f"{PACKAGE}.diagnostics"),
         )
     return modules
 
@@ -185,6 +206,9 @@ def _import_test_modules():
     child_devices_module,
     light_module,
     monitored_module,
+    actuators_module,
+    siren_module,
+    diagnostics_module,
 ) = _import_test_modules()
 
 
@@ -1216,3 +1240,156 @@ class LeakReconciliationTests(unittest.IsolatedAsyncioTestCase):
                 await monitored_module.poll_monitored_devices([coordinator])
         self.assertEqual(coordinator.async_refresh.await_count, 2)
         self.assertIsNone(coordinator.update_interval)
+
+
+class CommissionedActuatorTests(unittest.IsolatedAsyncioTestCase):
+    def actuator(self, model, *capabilities):
+        did = "fixture-actuator"
+        options = {
+            actuators_module.CONF_COMMISSIONED_ACTUATORS: {
+                did: {"model": model, "capabilities": list(capabilities)}
+            }
+        }
+        api = SimpleNamespace(
+            res_write=AsyncMock(return_value={"code": 0}),
+            get_resource_values=AsyncMock(),
+        )
+        device = {"did": did, "model": model, "parentDid": "fixture-parent"}
+        actuator = actuators_module.AqaraActuator(api, device, SimpleNamespace(options=options), _Coordinator())
+        return actuator, api
+
+    async def test_default_setup_and_ungranted_actions_send_no_commands(self):
+        hub, api = self.actuator(actuators_module.M1S_CN_MODEL)
+        entry = SimpleNamespace(entry_id="entry")
+        hass = SimpleNamespace(data={siren_module.DOMAIN: {"entry": {"actuators": {hub.did: hub}}}})
+        add = Mock()
+        await siren_module.async_setup_entry(hass, entry, add)
+        add.assert_called_once_with([])
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await hub.play("alarm")
+
+        curtain, curtain_api = self.actuator(actuators_module.C3_MODEL)
+        cover = cover_module.AqaraC3Cover(curtain.coordinator, curtain.device, curtain)
+        self.assertEqual(cover._attr_supported_features, 0)
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await cover.async_open_cover()
+        for mock_api in (api, curtain_api):
+            mock_api.res_write.assert_not_awaited()
+            mock_api.get_resource_values.assert_not_awaited()
+
+    async def test_siren_validates_tone_volume_duration_and_never_exposes_off(self):
+        hub, api = self.actuator(
+            actuators_module.M1S_CN_MODEL, "alarm_play", "alarm_tone", "alarm_volume", "alarm_duration"
+        )
+        siren = siren_module.AqaraM1SSiren(hub)
+        self.assertTrue(siren._attr_supported_features & _SirenFeature.TURN_ON)
+        self.assertFalse(siren._attr_supported_features & _SirenFeature.TURN_OFF)
+        for invalid in (
+            {"tone": 21}, {"volume_level": float("nan")}, {"volume_level": 1.01},
+            {"duration": -1}, {"duration": 0}, {"duration": 11},
+        ):
+            with self.assertRaises(RuntimeError):
+                await siren.async_turn_on(**invalid)
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            await siren.async_turn_off()
+        api.res_write.assert_not_awaited()
+        api.get_resource_values.assert_not_awaited()
+
+    async def test_siren_checks_settings_and_rechecks_native_alarm_before_start(self):
+        hub, api = self.actuator(actuators_module.M1S_CN_MODEL, "alarm_play", "alarm_duration")
+        idle = {channel.status: 0 for channel in actuators_module.SOUND_CHANNELS.values()}
+        settings = {"14.1.85": 0, "14.1.1000": 10, "14.1.113": 1}
+        api.get_resource_values.side_effect = [
+            {**settings, **idle},
+            {**settings, **idle, "14.1.113": 2, "14.1.111": 1},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "active or its status is unknown"):
+            await hub.play("alarm", duration=2)
+        api.res_write.assert_awaited_once_with(
+            {"subjectId": hub.did, "data": {"14.1.113": 2}}, retry_on_auth=False
+        )
+
+    async def test_playback_starts_only_requested_channel_after_validated_idle_check(self):
+        for prefix, channel, tone in (("14.1", "alarm", 0), ("14.2", "doorbell", 0), ("14.3", "music", 10)):
+            with self.subTest(channel=channel):
+                hub, api = self.actuator(actuators_module.M1S_CN_MODEL, f"{channel}_play")
+                idle = {item.status: 0 for item in actuators_module.SOUND_CHANNELS.values()}
+                params = {f"{prefix}.85": tone, f"{prefix}.1000": 5, f"{prefix}.113": "2"}
+                api.get_resource_values.return_value = {**params, **idle}
+                await hub.play(channel)
+                api.res_write.assert_awaited_once_with(
+                    {"subjectId": hub.did, "data": {f"{prefix}.111": 1}}, retry_on_auth=False
+                )
+
+    async def test_curtain_features_and_payloads_require_individual_grants(self):
+        model = actuators_module.C3_MODEL
+        curtain, api = self.actuator(model, "cover_open", "cover_close", "cover_stop", "cover_position")
+        cover = cover_module.AqaraC3Cover(curtain.coordinator, curtain.device, curtain)
+        self.assertEqual(cover._attr_supported_features, 15)
+        api.get_resource_values.return_value = {"13.4.85": 2, "4.1.85": 1}
+        await cover.async_open_cover()
+        await cover.async_close_cover()
+        await cover.async_set_cover_position(position=45)
+        await cover.async_stop_cover()
+        self.assertEqual([call.args[0]["data"] for call in api.res_write.await_args_list],
+                         [{"14.2.85": 0}, {"14.2.85": 1}, {"1.1.85": 45}, {"14.2.85": 2}])
+        self.assertEqual(api.get_resource_values.await_count, 3)
+        api.get_resource_values.return_value = {"13.4.85": 3, "4.1.85": 1}
+        with self.assertRaisesRegex(RuntimeError, "obstructed"):
+            await cover.async_open_cover()
+        with self.assertRaisesRegex(RuntimeError, "integer"):
+            await cover.async_set_cover_position(position=True)
+        self.assertEqual(api.res_write.await_count, 4)
+
+    async def test_setting_requires_supported_range_and_readback(self):
+        curtain, api = self.actuator(actuators_module.C3_MODEL, "curtain_speed")
+        with self.assertRaisesRegex(RuntimeError, "Invalid"):
+            await curtain.set_setting("curtain_speed", 101)
+        api.get_resource_values.side_effect = [{"13.4.85": 2, "4.1.85": 1}, {"1.35.85": 35}]
+        await curtain.set_setting("curtain_speed", 35.0)
+        self.assertEqual(curtain.coordinator.refresh_requests, 1)
+        api.res_write.assert_awaited_once_with(
+            {"subjectId": curtain.did, "data": {"1.35.85": 35}}, retry_on_auth=False
+        )
+
+    async def test_partial_or_uncertain_motion_is_not_retried(self):
+        curtain, api = self.actuator(actuators_module.C3_MODEL, "cover_stop")
+        api.res_write.return_value = {"code": 0, "result": [{"resources": [{"statusCode": 42}]}]}
+        with self.assertRaisesRegex(RuntimeError, "complete command"):
+            await curtain.move_curtain("cover_stop")
+        api.res_write.assert_awaited_once()
+        api.res_write.reset_mock()
+        api.res_write.side_effect = TimeoutError
+        with self.assertRaisesRegex(RuntimeError, "outcome is unknown"):
+            await curtain.move_curtain("cover_stop")
+        api.res_write.assert_awaited_once()
+
+    async def test_diagnostics_share_no_credentials_or_device_identifier(self):
+        coordinator, manager = LeakReconciliationTests().setup_leak()
+        manager.diagnostics = Mock(return_value={"sse_connected": True})
+        entry = SimpleNamespace(entry_id="entry", data={"secret": "fixture-token"})
+        data = {"bridge_manager": manager, "child_coordinators": {"fixture-leak": coordinator}}
+        hass = SimpleNamespace(data={siren_module.DOMAIN: {"entry": data}})
+        reported = await diagnostics_module.async_get_config_entry_diagnostics(hass, entry)
+        self.assertTrue(reported["bridge"]["sse_connected"])
+        self.assertIsNone(reported["monitored_devices"][0]["last_cloud_read_ok"])
+        self.assertNotIn("fixture", json.dumps(reported))
+
+    async def test_grant_is_bound_to_model_and_rechecked_before_write(self):
+        curtain, api = self.actuator(actuators_module.C3_MODEL, "cover_open")
+        profile = curtain._entry.options[actuators_module.CONF_COMMISSIONED_ACTUATORS][curtain.did]
+        profile["model"] = actuators_module.M1S_CN_MODEL
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await curtain.move_curtain("cover_open")
+        api.get_resource_values.assert_not_awaited()
+
+        profile["model"] = actuators_module.C3_MODEL
+
+        async def read(*_args):
+            profile["capabilities"] = []
+            return {"13.4.85": 2, "4.1.85": 1}
+
+        api.get_resource_values.side_effect = read
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await curtain.move_curtain("cover_open")
+        api.res_write.assert_not_awaited()

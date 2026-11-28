@@ -340,7 +340,7 @@ class AqaraApi:
             )
             return data
 
-    async def res_write(self, payload: dict) -> Any:
+    async def res_write(self, payload: dict, *, retry_on_auth: bool = True) -> Any:
         subject_id = payload["subjectId"]
         data = [
             {
@@ -351,7 +351,9 @@ class AqaraApi:
                 ],
             }
         ]
-        return await self._open_request("write.resource.device", data, authenticated=True)
+        return await self._open_request(
+            "write.resource.device", data, authenticated=True, retry_on_auth=retry_on_auth
+        )
 
     async def res_query(self, payload: dict) -> Any:
         resources = []

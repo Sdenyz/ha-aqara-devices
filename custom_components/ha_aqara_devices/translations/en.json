@@ -37,6 +37,9 @@
         }
     },
     "options": {
+        "abort": {
+            "no_actuators": "No supported Aqara actuator was discovered."
+        },
         "step": {
             "init": {
                 "title": "Aqara Devices",
@@ -44,7 +47,8 @@
                 "menu_options": {
                     "account_bridge": "Account and bridge",
                     "go2rtc": "go2rtc",
-                    "camera_streams": "Camera streams"
+                    "camera_streams": "Camera streams",
+                    "actuators": "Actuator commissioning"
                 }
             },
             "auth_code": {
@@ -52,6 +56,19 @@
                 "description": "Enter the verification code sent by Aqara to your email or phone.",
                 "data": {
                     "auth_code": "Authorization code"
+                }
+            },
+            "actuators": {
+                "title": "Actuator commissioning",
+                "data": {
+                    "device": "Device"
+                }
+            },
+            "actuator_capabilities": {
+                "title": "Actuator commissioning",
+                "description": "Use an isolated test device. Each option allows an unverified physical write on this device. Clear the option to revoke it.",
+                "data": {
+                    "capabilities": "Commissioned capabilities"
                 }
             },
             "account_bridge": {

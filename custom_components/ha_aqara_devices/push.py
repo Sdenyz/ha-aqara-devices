@@ -131,7 +131,9 @@ class AqaraBridgePushManager:
         self._subscribed = False
         self._started = False
         self._sse_connected: bool | None = None
+        self._last_bridge_health_attempt: str | None = None
         self._last_bridge_health_ok: str | None = None
+        self._bridge_health_ok: bool | None = None
         self._last_stream_event: str | None = None
         self._event_id = 0
         self._seen_event_ids: dict[tuple[str, str], dict[int, None]] = {}
@@ -260,6 +262,8 @@ class AqaraBridgePushManager:
                 await task
 
     async def _check_health(self) -> None:
+        self._last_bridge_health_attempt = datetime.now(UTC).isoformat()
+        self._bridge_health_ok = False
         url = f"{self._bridge_url}/health"
         timeout = ClientTimeout(total=10)
         async with self._session.get(url, timeout=timeout) as response:
@@ -274,6 +278,7 @@ class AqaraBridgePushManager:
                 raise AqaraBridgeNotReady(
                     "Aqara bridge RocketMQ consumer is not ready"
                 )
+            self._bridge_health_ok = True
             self._last_bridge_health_ok = datetime.now(UTC).isoformat()
             _LOGGER.info("Aqara bridge health OK")
 
@@ -420,6 +425,8 @@ class AqaraBridgePushManager:
         return {
             "sse_connected": self._sse_connected,
             "subscription_count": len(self._subscriptions),
+            "last_bridge_health_attempt": self._last_bridge_health_attempt,
+            "last_bridge_health_ok": self._bridge_health_ok,
             "last_bridge_health_success": self._last_bridge_health_ok,
             "last_stream_event_received": self._last_stream_event,
         }

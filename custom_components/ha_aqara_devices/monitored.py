@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from inspect import signature
 from typing import Any
 
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -19,8 +20,12 @@ class MonitoredCoordinator(DataUpdateCoordinator):
 
     independent_polling = True
 
-    def __init__(self, hass, logger, name, api, did, resource_ids, specs):
-        super().__init__(hass, logger, name=name)
+    def __init__(self, hass, logger, name, api, did, resource_ids, specs, *, entry=None):
+        kwargs = {"name": name}
+        # Home Assistant 2024.6 predates the explicit config_entry parameter.
+        if "config_entry" in signature(DataUpdateCoordinator.__init__).parameters:
+            kwargs["config_entry"] = entry
+        super().__init__(hass, logger, **kwargs)
         self._api = api
         self._did = did
         self.resource_ids = resource_ids
@@ -55,7 +60,8 @@ class MonitoredCoordinator(DataUpdateCoordinator):
             before = self._push_revisions.copy()
             self.last_cloud_attempt = datetime.now(UTC).isoformat()
             try:
-                raw = await self._api.get_resource_values(self._did, requested)
+                async with asyncio.timeout(15):
+                    raw = await self._api.get_resource_values(self._did, requested)
                 values = validate_monitoring_values(raw, [self._specs[key] for key in requested])
                 if not values:
                     raise UpdateFailed("Aqara device returned no valid monitored values")
