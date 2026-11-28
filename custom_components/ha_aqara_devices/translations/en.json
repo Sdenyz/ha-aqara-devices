@@ -157,6 +157,9 @@
       }
     },
         "binary_sensor": {
+            "unresolved_leak": {
+                "name": "Unresolved leak alarm"
+            },
       "water_leak": {
         "name": "Water leak"
       },
@@ -254,6 +257,14 @@
             }
         },
         "sensor": {
+            "engineering_status": {
+                "name": "Engineering status",
+                "state": {
+                    "initializing": "Initializing",
+                    "degraded": "Degraded",
+                    "ready": "Ready"
+                }
+            },
       "m1s_alarm_tone": {
         "name": "Alarm tone ID"
       },

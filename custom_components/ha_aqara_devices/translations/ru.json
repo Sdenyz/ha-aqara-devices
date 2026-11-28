@@ -70,6 +70,9 @@
       }
     },
         "binary_sensor": {
+            "unresolved_leak": {
+                "name": "Не закрыта тревога о протечке"
+            },
       "water_leak": {
         "name": "Протечка воды"
       },
@@ -167,6 +170,14 @@
             }
         },
         "sensor": {
+            "engineering_status": {
+                "name": "Состояние интеграции",
+                "state": {
+                    "initializing": "Инициализация",
+                    "degraded": "Сбой связи",
+                    "ready": "Готово"
+                }
+            },
       "m1s_alarm_tone": {
         "name": "Номер мелодии тревоги"
       },

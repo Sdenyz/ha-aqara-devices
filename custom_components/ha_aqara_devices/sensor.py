@@ -252,6 +252,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             continue
         entities.append(AqaraGenericChildSensor(coordinator, spec))
 
+    if data.get("api") is not None:
+        entities.append(AqaraEngineeringStatus(entry.entry_id, data))
     async_add_entities(entities)
 
 
@@ -502,3 +504,43 @@ class AqaraGenericChildSensor(CoordinatorEntity, SensorEntity):
             return float(value) * float(self._scale)
         except (TypeError, ValueError):
             return None
+
+
+
+class AqaraEngineeringStatus(SensorEntity):
+    """Opt-in entry-level signals for HA12, without physical availability claims."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "engineering_status"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["initializing", "degraded", "ready"]
+
+    def __init__(self, entry_id, data):
+        self._attr_unique_id = f"{entry_id}_ha08_engineering_status"
+        self._data = data
+
+    async def async_update(self) -> None:
+        api = self._data["api"]
+        bridge = self._data.get("bridge_manager")
+        transport = bridge.diagnostics() if bridge else {}
+        monitored = [
+            item.diagnostics() for item in self._data.get("child_coordinators", {}).values()
+            if getattr(item, "independent_polling", False)
+        ]
+        outcomes = [item.command_outcome for item in self._data.get("actuators", {}).values()]
+        attrs = {
+            **transport,
+            "last_api_request_ok": api.last_request_ok,
+            "api_rate_limited": api.rate_limited,
+            "last_cloud_read_success": max((item["last_cloud_success"] for item in monitored if item["last_cloud_success"]), default=None),
+            "last_cloud_read_failure": max((item["last_cloud_failure"] for item in monitored if item["last_cloud_failure"]), default=None),
+            "last_valid_device_event": max((item["last_valid_push_received"] for item in monitored if item["last_valid_push_received"]), default=None),
+            "unconfirmed_actuator_count": sum(value in {"requested", "accepted_unconfirmed", "observed_unconfirmed", "uncertain"} for value in outcomes),
+            "physical_device_freshness": "unknown",
+        }
+        self._attr_extra_state_attributes = attrs
+        checks = (attrs.get("sse_connected"), attrs.get("last_bridge_health_ok"), attrs.get("subscriptions_accepted"), api.last_request_ok)
+        degraded = api.rate_limited or False in checks or any(item["last_cloud_read_ok"] is False for item in monitored)
+        self._attr_native_value = "degraded" if degraded else "initializing" if None in checks else "ready"

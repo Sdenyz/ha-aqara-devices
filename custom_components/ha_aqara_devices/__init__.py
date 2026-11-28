@@ -154,7 +154,7 @@ def _create_resilient_coordinator(
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
-        name=f"{DOMAIN}-{label}-{did}",
+        name=f"{DOMAIN}-{label}",
         update_method=_build_resilient_update(
             fetch_method,
             label,
@@ -327,7 +327,7 @@ def _setup_child_coordinators(
         resource_ids_by_did[did] = resource_ids
         if any(spec.get("poll_when_connected") for spec in specs):
             coordinators[did] = MonitoredCoordinator(
-                hass, _LOGGER, f"{DOMAIN}-child-state-{did}", api, did, resource_ids, specs, entry=entry, leak_journal=leak_journal
+                hass, _LOGGER, f"{DOMAIN}-child-state", api, did, resource_ids, specs, entry=entry, leak_journal=leak_journal
             )
         else:
             coordinators[did] = _create_resilient_coordinator(
@@ -867,7 +867,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return
 
         change_label = "enabled" if changes["disabled_by"] is None else "disabled"
-        _LOGGER.info("Aqara entity %s was %s; scheduling integration reload", entity_id, change_label)
+        _LOGGER.info("An Aqara entity was %s; scheduling integration reload", change_label)
         hass.config_entries.async_schedule_reload(entry.entry_id)
 
     entry.async_on_unload(hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, _handle_entity_registry_update))

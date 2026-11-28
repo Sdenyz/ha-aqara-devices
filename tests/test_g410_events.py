@@ -750,7 +750,7 @@ class G410EventTests(unittest.TestCase):
             entity._triggered_events[-1],
         )
 
-    def test_known_g410_log_hashes_member_id(self):
+    def test_known_g410_log_omits_member_and_device_identifiers(self):
         coordinator = _Coordinator()
         manager = _manager(coordinator)
 
@@ -760,7 +760,8 @@ class G410EventTests(unittest.TestCase):
                 [_event("13.95.85", "private-member-id", msgId="first", time=1710000000000)],
             )
 
-        self.assertTrue(any("valueHash=" in line for line in logs.output))
+        self.assertTrue(any("Received supported G410" in line for line in logs.output))
+        self.assertNotIn("subjectId=", "\n".join(logs.output))
         self.assertFalse(any("private-member-id" in line for line in logs.output))
 
     def test_event_resources_are_not_queryable(self):
@@ -948,7 +949,7 @@ class G410EventTests(unittest.TestCase):
         self.assertEqual([], coordinator.updates)
         self.assertTrue(
             any(
-                "subjectId=g410 resourceId=13.108.85 valueHash=" in line
+                "Ignoring unknown G410 resource" in line
                 for line in logs.output
             )
         )
@@ -968,9 +969,9 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
             res_write=AsyncMock(return_value={"code": 0}),
             get_resource_values=AsyncMock(),
         )
-        light = light_module.AqaraM1SNightLight(
-            coordinator, api, {"did": did, "model": "lumi.gateway.acn004"}
-        )
+        light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
+            api, {"did": did, "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
+        ))
         light.available = True
         api.res_write.assert_not_awaited()
         self.assertFalse(light.is_on)
@@ -979,7 +980,7 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
         values = {light_module.STATUS: 1, light_module.BRIGHTNESS: 50, light_module.ARGB: argb}
         api.get_resource_values.side_effect = [{light_module.STATUS: 0}, values]
         await light.async_turn_on(brightness=128, rgb_color=(1, 2, 255))
-        api.res_write.assert_awaited_once_with({"subjectId": did, "data": values})
+        api.res_write.assert_awaited_once_with({"subjectId": did, "data": values}, retry_on_auth=False)
         self.assertTrue(light.is_on)
         self.assertEqual(light.rgb_color, (1, 2, 255))
         self.assertEqual(light.brightness, 128)
@@ -993,9 +994,9 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
         coordinator = _Coordinator()
         coordinator.data = {light_module.STATUS: 3, light_module.BRIGHTNESS: 25}
         api = SimpleNamespace(res_write=AsyncMock())
-        light = light_module.AqaraM1SNightLight(
-            coordinator, api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}
-        )
+        light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
+        ))
         light.available = True
         self.assertIsNone(light.is_on)
         self.assertTrue(light.extra_state_attributes["smart_night_light"])
@@ -1015,9 +1016,9 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
             res_write=AsyncMock(),
             get_resource_values=AsyncMock(return_value={light_module.STATUS: 0}),
         )
-        light = light_module.AqaraM1SNightLight(
-            coordinator, api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}
-        )
+        light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
+        ))
         light.available = True
         api.res_write.return_value = {"code": 0, "result": [{"statusCode": 1}]}
         with self.assertRaisesRegex(RuntimeError, "partial"):
@@ -1393,3 +1394,40 @@ class CommissionedActuatorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "disabled"):
             await curtain.move_curtain("cover_open")
         api.res_write.assert_not_awaited()
+
+
+class ProductionReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_poll_sweep_isolates_an_unexpected_device_failure(self):
+        failed = SimpleNamespace(async_refresh=AsyncMock(side_effect=ValueError("fixture")))
+        healthy = SimpleNamespace(async_refresh=AsyncMock())
+        with patch.object(monitored_module.asyncio, "sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await monitored_module.poll_monitored_devices([failed, healthy])
+        healthy.async_refresh.assert_awaited_once()
+
+    async def test_heartbeat_only_stream_has_read_timeout_and_discards_partial_eof(self):
+        from contextlib import asynccontextmanager
+
+        manager = _manager(_Coordinator())
+        manager._bridge_url = "http://fixture.invalid"
+        manager._bridge_token = "fixture"
+        manager._stop_event = asyncio.Event()
+        manager._connected_event = asyncio.Event()
+        manager._set_sse_connected = Mock()
+        manager._apply_events = Mock()
+
+        async def content():
+            for frame in (b': keepalive\n', b'event: heartbeat\n', b'\n',
+                          b'event: batch\n', b'data: {"events": []}\n'):
+                yield frame
+
+        @asynccontextmanager
+        async def get(_url, **kwargs):
+            self.assertEqual(kwargs["timeout"].sock_read, 90)
+            yield SimpleNamespace(status=200, content=content())
+
+        manager._session = SimpleNamespace(get=get)
+        with patch.object(push_module, "ClientTimeout", side_effect=SimpleNamespace):
+            await manager._stream_events()
+        self.assertIsNotNone(manager._last_stream_frame)
+        manager._apply_events.assert_not_called()

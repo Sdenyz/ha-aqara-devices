@@ -20,6 +20,9 @@ COVER_OPERATION = "13.4.85"
 COVER_CALIBRATED = "4.1.85"
 COVER_POSITION = "1.1.85"
 COVER_MOTOR_COMMAND = "14.2.85"
+LIGHT_STATUS = "14.7.111"
+LIGHT_ARGB = "14.7.85"
+LIGHT_BRIGHTNESS = "14.7.1006"
 
 
 @dataclass(frozen=True)
@@ -130,6 +133,7 @@ class AqaraActuator:
         self.coordinator = coordinator
         self._entry = config_entry
         self._lock = asyncio.Lock()
+        self.command_outcome: str | None = None
 
     def enabled(self, capability: str) -> bool:
         return capability in commissioned_capabilities(self._entry.options, self.did, self.model)
@@ -145,18 +149,50 @@ class AqaraActuator:
         except Exception:
             raise HomeAssistantError("Aqara command prerequisites could not be read") from None
 
-    async def _write(self, capability: str, values: dict[str, int]) -> None:
+    async def _write(self, capability: str | None, values: dict[str, int]) -> None:
         # Check again after awaited preflight operations in case the grant changed.
-        self._require(capability)
+        if capability is not None:
+            self._require(capability)
+        self.command_outcome = "requested"
         try:
             async with asyncio.timeout(10):
                 response = await self._api.res_write(
                     {"subjectId": self.did, "data": values}, retry_on_auth=False
                 )
-        except Exception:
+        except (Exception, asyncio.CancelledError) as err:
+            self.command_outcome = "uncertain"
+            if isinstance(err, asyncio.CancelledError):
+                raise
             raise HomeAssistantError("Aqara command outcome is unknown; check the device before repeating it") from None
         if not _response_accepted(response):
-            raise HomeAssistantError("Aqara did not accept the complete command")
+            self.command_outcome = "rejected" if isinstance(response, dict) else "uncertain"
+            raise HomeAssistantError("Aqara did not accept the complete command (rejected or partial response)")
+        self.command_outcome = "accepted_unconfirmed"
+
+    async def set_light(self, values: dict[str, int]) -> None:
+        if self.model != M1S_CN_MODEL:
+            raise HomeAssistantError("Aqara night light is unsupported for this model")
+        bounds = {LIGHT_STATUS: (0, 1), LIGHT_BRIGHTNESS: (1, 100), LIGHT_ARGB: (0, 0xFFFFFFFF)}
+        if not values or any(
+            key not in bounds or parse_monitoring_value(value, bounds[key]) is None
+            for key, value in values.items()
+        ):
+            raise HomeAssistantError("Invalid M1S night light values")
+        async with self._lock:
+            current = await self._read(LIGHT_STATUS)
+            if parse_monitoring_value(current.get(LIGHT_STATUS), (0, 1)) is None:
+                raise HomeAssistantError("M1S night light mode is unknown or controlled by Aqara")
+            await self._write(None, values)
+            before = self.coordinator.data
+            observed = await self._read(*values)
+            self.command_outcome = "observed_unconfirmed"
+            confirmed = {key: parse_monitoring_value(observed.get(key), bounds[key]) for key in values}
+            if confirmed != values:
+                raise HomeAssistantError("M1S night light command was not confirmed by state readback")
+            self.command_outcome = "confirmed_readback"
+            # Avoid replacing telemetry published while the readback was in flight.
+            if self.coordinator.data is before:
+                self.coordinator.async_set_updated_data({**(before or {}), **confirmed})
 
     @staticmethod
     def _require_idle_sound(values: dict[str, Any]) -> None:
@@ -184,8 +220,10 @@ class AqaraActuator:
                 await self._require_ready_curtain()
             await self._write(key, {setting.resource_id: value})
             observed = await self._read(setting.resource_id)
+            self.command_outcome = "observed_unconfirmed"
             if setting.decode(observed.get(setting.resource_id)) != value:
                 raise HomeAssistantError("Aqara setting was not confirmed by cloud readback")
+            self.command_outcome = "confirmed_readback"
 
         await self.coordinator.async_request_refresh()
 
