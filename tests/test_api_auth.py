@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
 import sys
 from types import ModuleType
 import unittest
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +109,29 @@ class AqaraAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(auth_updates[-1]["refresh_token"], "refresh-token")
         self.assertEqual(auth_updates[-1]["open_id"], "open-id")
 
+    async def test_simultaneous_rejections_renew_one_token(self):
+        session = _Session([
+            {"code": 0, "result": {"accessToken": "new-access", "expiresIn": "3600"}},
+        ])
+        api = api_module.AqaraApi(
+            "EU", session, app_id="app-id", app_key="app-key", key_id="key-id",
+            access_token="old-access", refresh_token="refresh-token",
+        )
+        await asyncio.gather(*(
+            api.refresh_access_token(force=True, rejected_token="old-access") for _ in range(4)
+        ))
+        self.assertEqual(len(session.requests), 1)
+
+    async def test_mutation_is_not_replayed_after_auth_error(self):
+        session = _Session([{"code": 108}])
+        api = api_module.AqaraApi(
+            "EU", session, app_id="app-id", app_key="app-key", key_id="key-id",
+            access_token="old-access", refresh_token="refresh-token",
+        )
+        with self.assertRaises(api_module.AqaraAuthError):
+            await api.res_write({"subjectId": "fixture", "data": {"fixture-resource": 1}})
+        self.assertEqual(len(session.requests), 1)
+
     async def test_code_108_from_refresh_requires_reauthentication(self):
         session = _Session(
             [
@@ -145,3 +170,47 @@ class AqaraAuthTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResourceApiTests(unittest.IsolatedAsyncioTestCase):
+    def api(self, session):
+        return api_module.AqaraApi(
+            "CN", session, app_id="fixture-app", app_key="fixture-key", key_id="fixture-key-id",
+            access_token="fixture-token", refresh_token="fixture-refresh",
+        )
+
+    async def test_resource_query_sends_empty_and_explicit_id(self):
+        session = _Session([{"code": 0}, {"code": 0}])
+        api = self.api(session)
+        model = "lumi.sensor_wleak.aq1"
+        await api.query_resource_info(model)
+        await api.query_resource_info(model, "3.1.85")
+        self.assertEqual([request["data"] for request in session.requests], [
+            {"intent": "query.resource.info", "data": {"model": model, "resourceId": ""}},
+            {"intent": "query.resource.info", "data": {"model": model, "resourceId": "3.1.85"}},
+        ])
+
+    async def test_resource_values_filter_partial_errors_and_wrong_subject(self):
+        api = self.api(_Session([]))
+        api.res_query = AsyncMock(return_value={"code": "0", "result": [
+            {"resourceId": "wrong", "subjectId": "wrong", "value": 0},
+            {"resourceId": "failed", "value": 0, "statusCode": 1},
+            {"resourceId": "missing", "value": {"value": None}},
+            {"resourceId": "ok", "value": "1"},
+        ]})
+        self.assertEqual(await api.get_resource_values("fixture", ["wrong", "failed", "missing", "ok"]), {"ok": "1"})
+
+    async def test_http_rate_limit_applies_cooldown_and_recovery(self):
+        session = _Session([{"code": 0}])
+        api = self.api(session)
+        limited = _Response({})
+        limited.status = 429
+        limited.headers = {"Retry-After": "90"}
+        with patch.object(api_module.time, "monotonic", return_value=100), patch.object(session, "post", return_value=limited) as post:
+            with self.assertRaisesRegex(RuntimeError, "rate limit"):
+                await api.query_resource_info("model")
+            with self.assertRaisesRegex(RuntimeError, "cooldown"):
+                await api.query_resource_info("model")
+            post.assert_called_once()
+        with patch.object(api_module.time, "monotonic", return_value=191):
+            self.assertEqual(await api.query_resource_info("model"), {"code": 0})

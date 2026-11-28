@@ -37,6 +37,9 @@
         }
     },
     "options": {
+        "abort": {
+            "no_actuators": "No supported Aqara actuator was discovered."
+        },
         "step": {
             "init": {
                 "title": "Aqara Devices",
@@ -44,7 +47,8 @@
                 "menu_options": {
                     "account_bridge": "Account and bridge",
                     "go2rtc": "go2rtc",
-                    "camera_streams": "Camera streams"
+                    "camera_streams": "Camera streams",
+                    "actuators": "Actuator commissioning"
                 }
             },
             "auth_code": {
@@ -52,6 +56,19 @@
                 "description": "Enter the verification code sent by Aqara to your email or phone.",
                 "data": {
                     "auth_code": "Authorization code"
+                }
+            },
+            "actuators": {
+                "title": "Actuator commissioning",
+                "data": {
+                    "device": "Device"
+                }
+            },
+            "actuator_capabilities": {
+                "title": "Actuator commissioning",
+                "description": "Use an isolated test device. Each option allows an unverified physical write on this device. Clear the option to revoke it.",
+                "data": {
+                    "capabilities": "Commissioned capabilities"
                 }
             },
             "account_bridge": {
@@ -134,7 +151,24 @@
         }
     },
     "entity": {
+    "light": {
+      "m1s_night_light": {
+        "name": "Night light"
+      }
+    },
         "binary_sensor": {
+            "unresolved_leak": {
+                "name": "Unresolved leak alarm"
+            },
+      "water_leak": {
+        "name": "Water leak"
+      },
+      "curtain_calibrated": {
+        "name": "Travel calibrated"
+      },
+      "curtain_hand_pull": {
+        "name": "Hand-pull start"
+      },
             "night_vision": {
                 "name": "Night vision"
             },
@@ -203,11 +237,100 @@
             }
         },
         "event": {
+      "a100_pro_live_door_event": {
+        "name": "Live door event",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "door_opened": "Door opened",
+              "door_closed": "Door closed",
+              "timeout_without_closing": "Closing timeout",
+              "knock_on_the_door": "Knock",
+              "attempted_break_in": "Attempted break-in",
+              "door_ajar": "Door ajar"
+            }
+          }
+        }
+      },
             "face_recognition_event": {
                 "name": "Face Recognition Event"
             }
         },
         "sensor": {
+            "engineering_status": {
+                "name": "Engineering status",
+                "state": {
+                    "initializing": "Initializing",
+                    "degraded": "Degraded",
+                    "ready": "Ready"
+                }
+            },
+      "m1s_alarm_tone": {
+        "name": "Alarm tone ID"
+      },
+      "m1s_alarm_duration": {
+        "name": "Alarm duration setting"
+      },
+      "m1s_alarm_volume": {
+        "name": "Alarm volume setting"
+      },
+      "m1s_doorbell_tone": {
+        "name": "Doorbell tone ID"
+      },
+      "m1s_doorbell_duration": {
+        "name": "Doorbell duration setting"
+      },
+      "m1s_doorbell_volume": {
+        "name": "Doorbell volume setting"
+      },
+      "m1s_music_tone": {
+        "name": "Music tone ID"
+      },
+      "m1s_music_duration": {
+        "name": "Music duration setting"
+      },
+      "m1s_music_volume": {
+        "name": "Music volume setting"
+      },
+      "m1s_system_volume": {
+        "name": "System volume setting"
+      },
+      "zigbee_link_quality": {
+        "name": "Zigbee link quality"
+      },
+      "reported_model": {
+        "name": "Reported model"
+      },
+      "alarm_playback": {
+        "name": "Alarm playback status"
+      },
+      "doorbell_playback": {
+        "name": "Doorbell playback status"
+      },
+      "music_playback": {
+        "name": "Music playback status"
+      },
+      "wifi_signal": {
+        "name": "Wi-Fi signal strength"
+      },
+      "curtain_position": {
+        "name": "Curtain opening"
+      },
+      "curtain_operation": {
+        "name": "Motor operation status"
+      },
+      "curtain_travel_time": {
+        "name": "Full travel time"
+      },
+      "curtain_opening_side": {
+        "name": "Opening side"
+      },
+      "curtain_polarity": {
+        "name": "Movement polarity"
+      },
+      "curtain_speed": {
+        "name": "Motor speed"
+      },
             "gateway_time_zone": {
                 "name": "Gateway Time Zone"
             },

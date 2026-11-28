@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable, Dict
+from typing import TYPE_CHECKING, Any, Callable, Dict
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
@@ -15,7 +16,7 @@ from homeassistant.helpers.update_coordinator import (
 
 from .binary_sensors import ALL_BINARY_SENSORS_DEF, G410_BINARY_SENSORS_DEF, G4_BINARY_SENSORS_DEF, M100_BINARY_SENSORS_DEF, M200_BINARY_SENSORS_DEF, M3_BINARY_SENSORS_DEF
 from .bridge_specs import g410_specs_for_model
-from .child_devices import CHILD_BINARY_SENSOR_PLATFORM
+from .child_devices import CHILD_BINARY_SENSOR_PLATFORM, LEAK_STATUS, UNRESOLVED_LEAK_SUFFIX, parse_monitoring_value
 from .const import (
     DOMAIN,
     FP2_DEVICE_LABEL,
@@ -35,6 +36,9 @@ from .device_info import build_child_device_info, build_device_info
 from .fp300 import FP300_BINARY_SENSORS_DEF
 from .fp2 import FP2_BINARY_SENSORS_DEF
 from .u200 import U200_BINARY_SENSORS_DEF
+
+if TYPE_CHECKING:
+    from .api import AqaraApi
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -249,6 +253,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         if coordinator is None:
             continue
         entities.append(AqaraGenericChildBinarySensor(coordinator, spec))
+        if spec["resource_id"] == LEAK_STATUS and getattr(coordinator, "leak_journal", None) is not None:
+            entities.append(AqaraUnresolvedLeak(coordinator, spec))
 
     async_add_entities(entities)
 
@@ -495,6 +501,10 @@ class AqaraGenericChildBinarySensor(CoordinatorEntity, BinarySensorEntity):
         else:
             self._attr_name = str(spec.get("name") or self._resource_id)
         self._attr_entity_registry_enabled_default = spec.get("enabled_default", False)
+        if spec.get("diagnostic"):
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        if device_class := spec.get("device_class"):
+            self._attr_device_class = BinarySensorDeviceClass(device_class)
         self._attr_extra_state_attributes = {
             "resource_id": self._resource_id,
             "resource_name": spec.get("name"),
@@ -502,6 +512,21 @@ class AqaraGenericChildBinarySensor(CoordinatorEntity, BinarySensorEntity):
             "parent_did": spec.get("parent_did"),
             "model": spec.get("model"),
         }
+
+    @property
+    def available(self) -> bool:
+        # A failed cloud read is not evidence that a reported leak is gone.
+        return super().available or (
+            self._spec.get("translation_key") == "water_leak" and self.is_on is True
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attributes = dict(self._attr_extra_state_attributes)
+        if self._spec.get("poll_when_connected"):
+            attributes.pop("parent_did", None)
+            attributes["last_successful_cloud_read"] = (self.coordinator.data or {}).get("last_successful_cloud_read")
+        return attributes
 
     @property
     def device_info(self):
@@ -534,4 +559,30 @@ class AqaraGenericChildBinarySensor(CoordinatorEntity, BinarySensorEntity):
         raw = data.get(self._resource_id)
         if raw is None:
             return None
+        if (bounds := self._spec.get("value_bounds")) is not None:
+            value = parse_monitoring_value(raw, bounds)
+            return None if value is None else bool(value)
         return self._truthy(raw)
+
+
+class AqaraUnresolvedLeak(AqaraGenericChildBinarySensor):
+    """Historical alarm retained independently of moisture telemetry."""
+
+    def __init__(self, coordinator, spec):
+        super().__init__(coordinator, spec)
+        self._attr_unique_id = f"{spec['unique_id']}{UNRESOLVED_LEAK_SUFFIX}"
+        self._attr_translation_key = "unresolved_leak"
+        self._attr_device_class = BinarySensorDeviceClass.PROBLEM
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.leak_journal.unresolved(self._spec["did"])
+
+    @property
+    def extra_state_attributes(self) -> None:
+        return None

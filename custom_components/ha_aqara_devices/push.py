@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import logging
@@ -12,6 +12,7 @@ from typing import Any
 from aiohttp import ClientSession, ClientTimeout
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from .child_devices import LEAK_MODEL, LEAK_STATUS, parse_monitoring_value
 from .const import BRIDGE_SANITY_INTERVAL_SECONDS
 
 from .api import AqaraApi, AqaraAuthError
@@ -34,10 +35,17 @@ from .bridge_specs import (
     spec_event_token_key,
     spec_state_key,
 )
-from .const import FP2_MODEL, FP300_MODEL
+from .const import A100_PRO_MODEL, FP2_MODEL, FP300_MODEL
+from .events import A100_PRO_LIVE_DOOR_EVENT_KEY
+from .sensors import A100_PRO_DOOR_EVENT
 
 _LOGGER = logging.getLogger(__name__)
 _EVENT_DEDUP_CACHE_SIZE = 256
+# Bridge v1.1.2 defaults to 15 s and allows operators to configure it.
+BRIDGE_DEFAULT_HEARTBEAT_SECONDS = 15
+BRIDGE_READ_TIMEOUT_SECONDS = 6 * BRIDGE_DEFAULT_HEARTBEAT_SECONDS
+BRIDGE_HEALTH_INTERVAL_SECONDS = 60
+MAX_SSE_EVENT_BYTES = 1_048_576
 
 
 class AqaraBridgeNotReady(RuntimeError):
@@ -128,8 +136,15 @@ class AqaraBridgePushManager:
         self._subscribed = False
         self._started = False
         self._sse_connected: bool | None = None
+        self._last_bridge_health_attempt: str | None = None
+        self._last_bridge_health_ok: str | None = None
+        self._bridge_health_ok: bool | None = None
+        self._last_stream_event: str | None = None
+        self._last_stream_frame: str | None = None
         self._event_id = 0
         self._seen_event_ids: dict[tuple[str, str], dict[int, None]] = {}
+        self._monitoring_event_times: dict[tuple[str, str], int] = {}
+        self._live_events_after_ms = 0
 
     @staticmethod
     def _normalize_subscriptions(subscriptions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -184,12 +199,16 @@ class AqaraBridgePushManager:
 
         interval = timedelta(seconds=BRIDGE_SANITY_INTERVAL_SECONDS)
         for coordinator in self._all_coordinators():
+            if getattr(coordinator, "independent_polling", False):
+                continue
             was_disabled = coordinator.update_interval is None
             coordinator.update_interval = None if connected else interval
             if not connected and was_disabled:
                 self._hass.async_create_task(coordinator.async_request_refresh())
+        for coordinator in self._a100_pro_coordinators.values():
+            coordinator.update_interval = interval
         for did, coordinator in self._child_coordinators.items():
-            if did in self._child_polling_dids:
+            if did in self._child_polling_dids and not getattr(coordinator, "independent_polling", False):
                 coordinator.update_interval = interval
         self._sse_connected = connected
         _LOGGER.info(
@@ -229,31 +248,33 @@ class AqaraBridgePushManager:
         self._stop_event.set()
         self._connected_event.clear()
 
+        task = self._listen_task
+        self._listen_task = None
+        self._started = False
+        self._sse_connected = False
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
         if self._subscribed:
             try:
                 await self._unsubscribe_all_resources()
             except AqaraAuthError as err:
                 _LOGGER.warning("Aqara bridge unsubscribe skipped because authentication failed: %s", err)
             except Exception as err:
-                _LOGGER.warning("Aqara bridge unsubscribe failed during shutdown: %s", err)
+                _LOGGER.warning("Aqara bridge unsubscribe failed during shutdown (%s)", type(err).__name__)
             finally:
                 self._subscribed = False
 
-        task = self._listen_task
-        self._listen_task = None
-        self._started = False
-        if task is not None:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
     async def _check_health(self) -> None:
+        self._last_bridge_health_attempt = datetime.now(UTC).isoformat()
+        self._bridge_health_ok = False
         url = f"{self._bridge_url}/health"
         timeout = ClientTimeout(total=10)
         async with self._session.get(url, timeout=timeout) as response:
             if response.status != 200:
-                body = await response.text()
-                raise RuntimeError(f"Aqara bridge health check failed ({response.status}): {body}")
+                raise RuntimeError(f"Aqara bridge health check failed ({response.status})")
 
             payload = await response.json()
             status = str(payload.get("status") or "").strip().lower()
@@ -261,17 +282,11 @@ class AqaraBridgePushManager:
             rocketmq_started = rocketmq_started_value is True or str(rocketmq_started_value).lower() == "true"
             if status != "up" or not rocketmq_started:
                 raise AqaraBridgeNotReady(
-                    "Aqara bridge RocketMQ consumer is not ready "
-                    f"(status={payload.get('status')}, rocketmqStarted={payload.get('rocketmqStarted')}, "
-                    f"lastError={payload.get('lastError')})"
+                    "Aqara bridge RocketMQ consumer is not ready"
                 )
-            _LOGGER.info(
-                "Aqara bridge health OK: status=%s rocketmq_started=%s nameserver=%s last_error=%s",
-                payload.get("status"),
-                rocketmq_started,
-                payload.get("nameserver"),
-                payload.get("lastError"),
-            )
+            self._bridge_health_ok = True
+            self._last_bridge_health_ok = datetime.now(UTC).isoformat()
+            _LOGGER.info("Aqara bridge health OK")
 
     async def _subscribe_all_resources(self) -> None:
         if not self._subscriptions:
@@ -279,14 +294,13 @@ class AqaraBridgePushManager:
 
         response = await self._api.subscribe_resources(self._subscriptions)
         if str(response.get("code")) != "0":
-            raise RuntimeError(f"Failed to subscribe bridge resources: {response}")
+            raise RuntimeError("Failed to subscribe Aqara bridge resources")
         self._subscribed = True
         _LOGGER.info(
             "Subscribed Aqara bridge resources for %s device(s), %s resource(s)",
             len(self._subscriptions),
             self._subscription_resource_count(),
         )
-        _LOGGER.debug("Aqara bridge subscription payload: %s", self._subscriptions)
 
     async def _unsubscribe_all_resources(self) -> None:
         if not self._subscriptions:
@@ -301,7 +315,7 @@ class AqaraBridgePushManager:
         ]
         response = await self._api.unsubscribe_resources(unsubscribe_payload)
         if str(response.get("code")) != "0":
-            raise RuntimeError(f"Failed to unsubscribe bridge resources: {response}")
+            raise RuntimeError("Failed to unsubscribe Aqara bridge resources")
         _LOGGER.info(
             "Unsubscribed Aqara bridge resources for %s device(s), %s resource(s)",
             len(self._subscriptions),
@@ -310,13 +324,15 @@ class AqaraBridgePushManager:
 
     async def _listen_loop(self) -> None:
         reconnect_delay = 1.0
+        reconnecting = False
         while not self._stop_event.is_set():
             self._connected_event.clear()
+            started_at = time.monotonic()
             try:
+                if reconnecting:
+                    await self._check_health()
+                    await self._subscribe_all_resources()
                 await self._stream_events()
-                was_connected = self._connected_event.is_set()
-                if was_connected:
-                    reconnect_delay = 1.0
                 if not self._stop_event.is_set():
                     _LOGGER.warning(
                         "Aqara bridge SSE stream closed; retrying in %.0f seconds",
@@ -328,9 +344,9 @@ class AqaraBridgePushManager:
                 if self._stop_event.is_set():
                     break
                 _LOGGER.warning(
-                    "Aqara bridge SSE connection failed; retrying in %.0f seconds: %s",
+                    "Aqara bridge SSE connection failed (%s); retrying in %.0f seconds",
+                    type(err).__name__,
                     reconnect_delay,
-                    err,
                 )
 
             self._connected_event.clear()
@@ -339,7 +355,10 @@ class AqaraBridgePushManager:
 
             # Re-enable polling before waiting for the SSE reconnect.
             self._set_sse_connected(False)
+            reconnecting = True
 
+            if time.monotonic() - started_at >= BRIDGE_READ_TIMEOUT_SECONDS:
+                reconnect_delay = 1.0
             await asyncio.sleep(reconnect_delay)
             reconnect_delay = min(reconnect_delay * 2, 30.0)
 
@@ -349,27 +368,34 @@ class AqaraBridgePushManager:
             "Accept": "text/event-stream",
             "Authorization": f"Bearer {self._bridge_token}",
         }
-        timeout = ClientTimeout(total=None, sock_connect=10, sock_read=None)
+        timeout = ClientTimeout(total=None, connect=10, sock_read=BRIDGE_READ_TIMEOUT_SECONDS)
         async with self._session.get(url, headers=headers, timeout=timeout) as response:
             if response.status != 200:
-                body = await response.text()
-                raise RuntimeError(f"Aqara bridge events connection failed ({response.status}): {body}")
+                raise RuntimeError(f"Aqara bridge events connection failed ({response.status})")
 
+            self._live_events_after_ms = time.time_ns() // 1_000_000
             self._connected_event.set()
             self._set_sse_connected(True)
-            _LOGGER.info("Connected to Aqara bridge SSE stream at %s", url)
+            _LOGGER.info("Connected to Aqara bridge SSE stream")
 
+            next_health = time.monotonic() + BRIDGE_HEALTH_INTERVAL_SECONDS
             event_name: str | None = None
             data_lines: list[str] = []
+            data_size = 0
             async for raw_line in response.content:
                 if self._stop_event.is_set():
                     break
 
+                self._last_stream_frame = datetime.now(UTC).isoformat()
+                if time.monotonic() >= next_health:
+                    await self._check_health()
+                    next_health = time.monotonic() + BRIDGE_HEALTH_INTERVAL_SECONDS
                 line = raw_line.decode("utf-8").rstrip("\r\n")
                 if not line:
                     await self._dispatch_sse_event(event_name, data_lines)
                     event_name = None
                     data_lines = []
+                    data_size = 0
                     continue
 
                 if line.startswith(":"):
@@ -380,16 +406,20 @@ class AqaraBridgePushManager:
                 if field == "event":
                     event_name = value
                 elif field == "data":
+                    data_size += len(raw_line)
+                    if data_size > MAX_SSE_EVENT_BYTES:
+                        raise RuntimeError("Aqara bridge SSE event exceeded its size limit")
                     data_lines.append(value)
-
-            if event_name or data_lines:
-                await self._dispatch_sse_event(event_name, data_lines)
 
     async def _dispatch_sse_event(self, event_name: str | None, data_lines: list[str]) -> None:
         if event_name in (None, "", "heartbeat") or not data_lines:
             return
 
-        payload = json.loads("\n".join(data_lines))
+        try:
+            payload = json.loads("\n".join(data_lines))
+        except ValueError:
+            _LOGGER.debug("Ignoring malformed Aqara bridge SSE data")
+            return
         if not isinstance(payload, dict):
             return
 
@@ -401,7 +431,20 @@ class AqaraBridgePushManager:
         if not isinstance(events, list):
             return
 
+        self._last_stream_event = datetime.now(UTC).isoformat()
         self._apply_events(payload_type, events)
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "sse_connected": self._sse_connected,
+            "subscription_count": len(self._subscriptions),
+            "subscriptions_accepted": self._subscribed,
+            "last_stream_frame_received": self._last_stream_frame,
+            "last_bridge_health_attempt": self._last_bridge_health_attempt,
+            "last_bridge_health_ok": self._bridge_health_ok,
+            "last_bridge_health_success": self._last_bridge_health_ok,
+            "last_stream_event_received": self._last_stream_event,
+        }
 
     def _apply_events(self, payload_type: str, events: list[Any]) -> None:
         pending_updates: dict[tuple[str, ...], tuple[DataUpdateCoordinator, dict[str, Any]]] = {}
@@ -426,6 +469,10 @@ class AqaraBridgePushManager:
         resource_id = str(payload.get("resourceId") or "")
         if did in self._cameras and resource_id == GESTURE_RESOURCE_ID:
             return True
+        if did in self._a100_pro_locks and resource_id == A100_PRO_DOOR_EVENT["api"]:
+            return True
+        if resource_id == LEAK_STATUS and self._child_devices.get(did, {}).get("model") == LEAK_MODEL:
+            return True
         if did in self._cameras:
             spec = G3_RESOURCE_SPEC_MAP.get(resource_id)
         elif did in self._g410_doorbells:
@@ -446,7 +493,7 @@ class AqaraBridgePushManager:
         did = str(payload.get("subjectId") or "")
         if not did:
             return
-        if int(payload.get("statusCode", 0) or 0) != 0:
+        if str(payload.get("statusCode", 0)) not in {"0", "", "None"}:
             return
 
         resource_id = str(payload.get("resourceId") or "")
@@ -474,24 +521,10 @@ class AqaraBridgePushManager:
         if did in self._g410_doorbells:
             model = str(self._g410_doorbells[did].get("model") or "")
             resource_spec_map = g410_resource_spec_map_for_model(model)
-            value_hash = hashlib.sha256(str(payload.get("value")).encode()).hexdigest()[:12]
-            _LOGGER.debug(
-                "G410 bridge event: payloadType=%s subjectId=%s resourceId=%s valueHash=%s time=%r hasMsgId=%s",
-                payload_type,
-                did,
-                resource_id,
-                value_hash,
-                payload.get("time"),
-                bool(payload.get("msgId")),
-            )
             if resource_id not in resource_spec_map:
-                _LOGGER.debug(
-                    "Unknown G410 event: subjectId=%s resourceId=%s valueHash=%s",
-                    did,
-                    resource_id,
-                    value_hash,
-                )
+                _LOGGER.debug("Ignoring unknown G410 resource")
                 return
+            _LOGGER.debug("Received supported G410 bridge resource")
             self._handle_shared_device_message(
                 payload_type,
                 did,
@@ -563,6 +596,12 @@ class AqaraBridgePushManager:
             return
 
         if did in self._a100_pro_locks:
+            if (
+                payload_type == "batch"
+                and resource_id == A100_PRO_DOOR_EVENT["api"]
+                and self._a100_pro_locks[did].get("model") == A100_PRO_MODEL
+            ):
+                self._queue_a100_door_event(did, payload, pending_updates)
             self._handle_shared_device_message(
                 payload_type,
                 did,
@@ -591,14 +630,17 @@ class AqaraBridgePushManager:
             return
 
         if did in self._child_devices and did in self._child_resource_specs:
-            if resource_id not in self._child_resource_specs[did]:
-                _LOGGER.debug(
-                    "Unknown Aqara child event: subjectId=%s resourceId=%s attach=%r",
-                    did,
-                    resource_id,
-                    payload.get("attach"),
-                )
+            spec = self._child_resource_specs[did].get(resource_id)
+            if spec is None:
+                _LOGGER.debug("Unknown Aqara child resource %s", resource_id)
                 return
+            if spec.get("poll_when_connected"):
+                # Bridge snapshots replay cached events. Polling supplies initial state.
+                if payload_type == "snapshot":
+                    return
+                coordinator = self._child_coordinators.get(did)
+                if coordinator is None or not coordinator.record_push(resource_id, payload.get("value"), payload.get("time")):
+                    return
             self._handle_shared_device_message(
                 payload_type,
                 did,
@@ -634,6 +676,33 @@ class AqaraBridgePushManager:
                 FP300_GROUP_SPEC_MAPS,
                 pending_updates,
             )
+
+    def _queue_a100_door_event(self, did: str, payload: dict, pending_updates: dict) -> None:
+        """Only emit live occurrences with fresh, ordered metadata."""
+        timestamp = parse_monitoring_value(payload.get("time"), (1, None))
+        value = parse_monitoring_value(payload.get("value"), (0, 5))
+        if timestamp is None or value is None or not payload.get("msgId"):
+            return
+        if timestamp < self._live_events_after_ms:
+            return
+        if not -5_000 <= time.time_ns() // 1_000_000 - timestamp <= 60_000:
+            return
+
+        resource_id = A100_PRO_DOOR_EVENT["api"]
+        key = (did, resource_id)
+        if timestamp < self._monitoring_event_times.get(key, 0):
+            return
+        coordinator = self._a100_pro_coordinators.get(did)
+        if coordinator is None or (event_id := self._event_occurrence_id(payload, did, resource_id)) is None:
+            return
+        self._monitoring_event_times[key] = timestamp
+        flush_key = ("device", did, coordinator.name)
+        state = self._base_state(
+            "batch", flush_key, self._a100_pro_state.get(did), coordinator, pending_updates
+        )
+        event_type = A100_PRO_DOOR_EVENT["value_map"][str(value)]
+        state[A100_PRO_LIVE_DOOR_EVENT_KEY] = (event_id, event_type)
+        self._queue_state_update(flush_key, coordinator, state, pending_updates)
 
     def _queue_state_update(
         self,
@@ -761,11 +830,16 @@ class AqaraBridgePushManager:
         state = self._base_state(
             payload_type,
             flush_key,
-            cache.get(did),
+            None if spec.get("poll_when_connected") else cache.get(did),
             coordinator,
             pending_updates,
         )
-        new_value = coerce_spec_value(spec, value, apply_scale=apply_scale)
+        if (bounds := spec.get("value_bounds")) is not None:
+            new_value = parse_monitoring_value(value, bounds)
+            if new_value is None:
+                return
+        else:
+            new_value = coerce_spec_value(spec, value, apply_scale=apply_scale)
 
         is_binary_event = spec.get("value_type") == "event"
         is_event_occurrence = is_binary_event or spec.get("event_occurrence", False)
@@ -790,7 +864,9 @@ class AqaraBridgePushManager:
                 state[event_time_key] = event_payload["time"]
             else:
                 state.pop(event_time_key, None)
-        elif key in state and state[key] == new_value:
+        elif key in state and state[key] == new_value and (
+            not spec.get("poll_when_connected") or coordinator.last_update_success
+        ):
             return
         else:
             state[key] = new_value

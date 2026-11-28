@@ -5,7 +5,13 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import aiohttp_client
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
     AREA_OPTIONS,
@@ -64,10 +70,63 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self) -> None:
         self._pending_input: dict[str, Any] | None = None
         self._selected_camera_did: str | None = None
+        self._selected_actuator: str | None = None
         self._discovered_homekit: dict[str, str] = {}
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        return self.async_show_menu(step_id="init", menu_options=["account_bridge", "go2rtc", "camera_streams"])
+        return self.async_show_menu(step_id="init", menu_options=["account_bridge", "go2rtc", "camera_streams", "actuators"])
+
+    async def async_step_actuators(self, user_input: dict[str, Any] | None = None):
+        data = self._runtime_entry_data() or {}
+        devices = data.get("actuators", {})
+        if not devices:
+            return self.async_abort(reason="no_actuators")
+        if user_input is not None:
+            if user_input["device"] not in devices:
+                return self.async_abort(reason="no_actuators")
+            self._selected_actuator = user_input["device"]
+            return await self.async_step_actuator_capabilities()
+        choices = {
+            did: f"{actuator.device.get('deviceName') or actuator.model} ({did[-6:]})"
+            for did, actuator in devices.items()
+        }
+        return self.async_show_form(
+            step_id="actuators", data_schema=vol.Schema({vol.Required("device"): vol.In(choices)})
+        )
+
+    async def async_step_actuator_capabilities(self, user_input: dict[str, Any] | None = None):
+        from .actuators import CAPABILITIES, CONF_COMMISSIONED_ACTUATORS, commissioned_capabilities
+
+        did = self._selected_actuator
+        data = self._runtime_entry_data() or {}
+        actuator = data.get("actuators", {}).get(did)
+        if actuator is None:
+            return self.async_abort(reason="no_actuators")
+        choices = CAPABILITIES[actuator.model]
+        options = dict(self.config_entry.options)
+        if user_input is not None:
+            selected = [key for key in choices if key in user_input["capabilities"]]
+            existing = options.get(CONF_COMMISSIONED_ACTUATORS, {})
+            devices = dict(existing) if isinstance(existing, dict) else {}
+            if selected:
+                devices[did] = {"model": actuator.model, "capabilities": selected}
+            else:
+                devices.pop(did, None)
+            options[CONF_COMMISSIONED_ACTUATORS] = devices
+            return await self._async_finish_options(options)
+
+        selected = list(commissioned_capabilities(options, did, actuator.model))
+        return self.async_show_form(
+            step_id="actuator_capabilities",
+            data_schema=vol.Schema({
+                vol.Required("capabilities", default=selected): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[{"value": value, "label": label} for value, label in choices.items()],
+                        multiple=True,
+                    )
+                ),
+            }),
+        )
 
     async def async_step_account_bridge(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}

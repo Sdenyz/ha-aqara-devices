@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import importlib
 import asyncio
+from enum import IntFlag
 import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 from types import ModuleType
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,21 @@ class _EnumLike(metaclass=_EnumLikeMeta):
     pass
 
 
+class _CoverFeature(IntFlag):
+    OPEN = 1
+    CLOSE = 2
+    SET_POSITION = 4
+    STOP = 8
+
+
+class _SirenFeature(IntFlag):
+    TURN_ON = 1
+    TURN_OFF = 2
+    TONES = 4
+    VOLUME_SET = 8
+    DURATION = 16
+
+
 class _Entity:
     def async_write_ha_state(self):
         self._write_count = getattr(self, "_write_count", 0) + 1
@@ -43,6 +59,8 @@ class _CoordinatorEntity(_Entity):
     def __init__(self, coordinator):
         self.coordinator = coordinator
 
+    available = True
+
     async def async_added_to_hass(self):
         return None
 
@@ -58,6 +76,26 @@ def _module(name: str, **attributes):
     for key, value in attributes.items():
         setattr(module, key, value)
     return module
+
+
+class _Coordinator:
+    name = "g410-state"
+    update_interval = None
+
+    def __init__(self, *args, name=None):
+        self.name = name or self.name
+        self.last_update_success = True
+        self.data = {}
+        self.updates = []
+        self.refresh_requests = 0
+
+    def async_set_updated_data(self, data):
+        self.data = data
+        self.updates.append(data)
+
+    async def async_request_refresh(self):
+        self.refresh_requests += 1
+
 
 
 def _import_test_modules():
@@ -88,11 +126,19 @@ def _import_test_modules():
         SensorStateClass=_EnumLike,
     )
     stub("homeassistant.components.event", EventEntity=_EventEntity)
+    stub("homeassistant.components.cover", CoverDeviceClass=_EnumLike,
+         CoverEntity=_Entity, CoverEntityFeature=_CoverFeature, ATTR_POSITION="position")
+    stub("homeassistant.components.siren", SirenEntity=_Entity, SirenEntityFeature=_SirenFeature,
+         ATTR_DURATION="duration", ATTR_VOLUME_LEVEL="volume_level", ATTR_TONE="tone")
+    stub("homeassistant.components.light", LightEntity=_Entity, ColorMode=_EnumLike,
+         ATTR_BRIGHTNESS="brightness", ATTR_RGB_COLOR="rgb_color")
+    stub("homeassistant.exceptions", HomeAssistantError=RuntimeError, ConfigEntryAuthFailed=RuntimeError)
     stub("homeassistant.config_entries", ConfigEntry=object)
     stub(
         "homeassistant.const",
         PERCENTAGE="%",
         UnitOfTemperature=_EnumLike,
+        EntityCategory=SimpleNamespace(DIAGNOSTIC="diagnostic"),
     )
     stub("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
     helpers = stub("homeassistant.helpers")
@@ -106,7 +152,8 @@ def _import_test_modules():
     stub(
         "homeassistant.helpers.update_coordinator",
         CoordinatorEntity=_CoordinatorEntity,
-        DataUpdateCoordinator=object,
+        DataUpdateCoordinator=_Coordinator,
+        UpdateFailed=RuntimeError,
     )
 
     class AqaraAuthError(RuntimeError):
@@ -134,6 +181,14 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.sensors"),
             importlib.import_module(f"{PACKAGE}.events"),
             importlib.import_module(f"{PACKAGE}.entity_migration"),
+            importlib.import_module(f"{PACKAGE}.cover"),
+            importlib.import_module(f"{PACKAGE}.child_devices"),
+            importlib.import_module(f"{PACKAGE}.light"),
+            importlib.import_module(f"{PACKAGE}.monitored"),
+            importlib.import_module(f"{PACKAGE}.actuators"),
+            importlib.import_module(f"{PACKAGE}.siren"),
+            importlib.import_module(f"{PACKAGE}.diagnostics"),
+            importlib.import_module(f"{PACKAGE}.leaks"),
         )
     return modules
 
@@ -148,24 +203,17 @@ def _import_test_modules():
     sensors,
     events,
     entity_migration,
+    cover_module,
+    child_devices_module,
+    light_module,
+    monitored_module,
+    actuators_module,
+    siren_module,
+    diagnostics_module,
+    leaks_module,
 ) = _import_test_modules()
 
 
-class _Coordinator:
-    name = "g410-state"
-    update_interval = None
-
-    def __init__(self):
-        self.data = {}
-        self.updates = []
-        self.refresh_requests = 0
-
-    def async_set_updated_data(self, data):
-        self.data = data
-        self.updates.append(data)
-
-    async def async_request_refresh(self):
-        self.refresh_requests += 1
 
 
 class _Hass:
@@ -178,6 +226,8 @@ def _manager(coordinator: _Coordinator, model: str = "lumi.camera.agl006"):
     manager = push_module.AqaraBridgePushManager.__new__(push_module.AqaraBridgePushManager)
     manager._event_id = 0
     manager._seen_event_ids = {}
+    manager._monitoring_event_times = {}
+    manager._live_events_after_ms = 0
     manager._cameras = {}
     manager._g2h_pro_cameras = {}
     manager._g410_doorbells = {"g410": {"did": "g410", "model": model}}
@@ -702,7 +752,7 @@ class G410EventTests(unittest.TestCase):
             entity._triggered_events[-1],
         )
 
-    def test_known_g410_log_hashes_member_id(self):
+    def test_known_g410_log_omits_member_and_device_identifiers(self):
         coordinator = _Coordinator()
         manager = _manager(coordinator)
 
@@ -712,7 +762,8 @@ class G410EventTests(unittest.TestCase):
                 [_event("13.95.85", "private-member-id", msgId="first", time=1710000000000)],
             )
 
-        self.assertTrue(any("valueHash=" in line for line in logs.output))
+        self.assertTrue(any("Received supported G410" in line for line in logs.output))
+        self.assertNotIn("subjectId=", "\n".join(logs.output))
         self.assertFalse(any("private-member-id" in line for line in logs.output))
 
     def test_event_resources_are_not_queryable(self):
@@ -900,7 +951,7 @@ class G410EventTests(unittest.TestCase):
         self.assertEqual([], coordinator.updates)
         self.assertTrue(
             any(
-                "subjectId=g410 resourceId=13.108.85 valueHash=" in line
+                "Ignoring unknown G410 resource" in line
                 for line in logs.output
             )
         )
@@ -909,3 +960,522 @@ class G410EventTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_m1s_light_uses_reported_state_and_checks_write_readback(self):
+        did = "fixture-hub"
+        coordinator = _Coordinator()
+        coordinator.data = {light_module.STATUS: "0", light_module.BRIGHTNESS: 42}
+        api = SimpleNamespace(
+            res_write=AsyncMock(return_value={"code": 0}),
+            get_resource_values=AsyncMock(),
+        )
+        light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
+            api, {"did": did, "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
+        ))
+        light.available = True
+        api.res_write.assert_not_awaited()
+        self.assertFalse(light.is_on)
+
+        argb = (50 << 24) | (1 << 16) | (2 << 8) | 255
+        values = {light_module.STATUS: 1, light_module.BRIGHTNESS: 50, light_module.ARGB: argb}
+        api.get_resource_values.side_effect = [{light_module.STATUS: 0}, values]
+        await light.async_turn_on(brightness=128, rgb_color=(1, 2, 255))
+        api.res_write.assert_awaited_once_with({"subjectId": did, "data": values}, retry_on_auth=False)
+        self.assertTrue(light.is_on)
+        self.assertEqual(light.rgb_color, (1, 2, 255))
+        self.assertEqual(light.brightness, 128)
+
+        api.get_resource_values.side_effect = [{light_module.STATUS: 1}, {}]
+        with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+            await light.async_turn_off()
+        self.assertTrue(light.is_on)
+
+    async def test_m1s_light_preserves_smart_mode_and_validates_rgb(self):
+        coordinator = _Coordinator()
+        coordinator.data = {light_module.STATUS: 3, light_module.BRIGHTNESS: 25}
+        api = SimpleNamespace(res_write=AsyncMock())
+        light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
+        ))
+        light.available = True
+        self.assertIsNone(light.is_on)
+        self.assertTrue(light.extra_state_attributes["smart_night_light"])
+        with self.assertRaisesRegex(RuntimeError, "controlled by Aqara"):
+            await light.async_turn_off()
+        coordinator.data[light_module.STATUS] = 2
+        self.assertIsNone(light.is_on)
+        coordinator.data[light_module.STATUS] = 1
+        with self.assertRaisesRegex(RuntimeError, "invalid.*RGB|Invalid.*RGB"):
+            await light.async_turn_on(rgb_color=(0, 0, 256))
+        api.res_write.assert_not_awaited()
+
+    async def test_m1s_light_does_not_retry_partial_or_uncertain_commands(self):
+        coordinator = _Coordinator()
+        coordinator.data = {light_module.STATUS: 0}
+        api = SimpleNamespace(
+            res_write=AsyncMock(),
+            get_resource_values=AsyncMock(return_value={light_module.STATUS: 0}),
+        )
+        light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
+        ))
+        light.available = True
+        api.res_write.return_value = {"code": 0, "result": [{"statusCode": 1}]}
+        with self.assertRaisesRegex(RuntimeError, "partial"):
+            await light.async_turn_on()
+        api.res_write.assert_awaited_once()
+
+        api.res_write.reset_mock()
+        api.res_write.side_effect = TimeoutError
+        with self.assertRaisesRegex(RuntimeError, "outcome is unknown"):
+            await light.async_turn_on()
+        api.res_write.assert_awaited_once()
+        self.assertFalse(light.is_on)
+
+    def test_curtain_reports_position_and_obstacle_without_commands(self):
+        coordinator = _Coordinator()
+        cover = cover_module.AqaraC3Cover(
+            coordinator, {"did": "fixture-curtain", "parentDid": "fixture-hub"}
+        )
+        self.assertEqual(cover._attr_supported_features, 0)
+        self.assertIsNone(cover.is_closed)
+        self.assertIsNone(cover.extra_state_attributes["obstacle_detected"])
+        coordinator.data = {"1.1.85": "28", "13.4.85": "3"}
+        self.assertEqual(cover.current_cover_position, 28)
+        self.assertFalse(cover.is_closed)
+        self.assertFalse(cover.is_opening)
+        self.assertTrue(cover.extra_state_attributes["obstacle_detected"])
+
+
+class ExtendedPushTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bad_json_does_not_drop_connection(self):
+        manager = _manager(_Coordinator())
+        await manager._dispatch_sse_event("batch", ["{"])
+
+    def test_leak_ignores_malformed_stale_and_snapshot_updates(self):
+        manager = _manager(_Coordinator())
+        did = "fixture-leak"
+        resource_id = "3.1.85"
+        child = {"did": did, "parentDid": "fixture-hub", "model": "lumi.sensor_wleak.aq1"}
+        specs = child_devices_module.build_child_entity_specs([child], {})
+        coordinator = monitored_module.MonitoredCoordinator(None, None, "leak", None, did, [resource_id], specs)
+        manager._child_devices = {did: child}
+        manager._child_coordinators = {did: coordinator}
+        manager._child_resource_specs = {did: {spec["resource_id"]: spec for spec in specs}}
+        manager._child_state = {}
+
+        def send(value, timestamp, kind="batch"):
+            manager._apply_events(kind, [{
+                "subjectId": did, "resourceId": resource_id, "time": timestamp, "value": value,
+            }])
+
+        send("0", 1)
+        send("1", 3)
+        for value in (None, "", "unknown", 2, True):
+            send(value, 4)
+        send("0", 2)
+        send("0", 5, "snapshot")
+        self.assertEqual(coordinator.data[resource_id], 1)
+        send("0", 6)
+        self.assertEqual(coordinator.data[resource_id], 0)
+
+    async def test_a100_live_events_deduplicate_without_changing_sensors(self):
+        coordinator = _Coordinator()
+        manager = _manager(_Coordinator())
+        did = "fixture-lock"
+        model = "aqara.lock.acn001"
+        lock = {"did": did, "deviceName": "Fixture lock", "model": model}
+        manager._a100_pro_locks = {did: lock}
+        manager._a100_pro_coordinators = {did: coordinator}
+        manager._a100_pro_state = {}
+        entity = event_module.AqaraA100ProDoorEvent(coordinator, lock)
+        await entity.async_added_to_hass()
+
+        def send(message_id, timestamp, kind="batch"):
+            manager._apply_events(kind, [{
+                "subjectId": did, "resourceId": "13.17.85", "value": "3",
+                "time": timestamp, "msgId": message_id,
+            }])
+            entity._handle_coordinator_update()
+
+        manager._live_events_after_ms = 1_709_999_997_000
+        with patch.object(push_module.time, "time_ns", return_value=1_710_000_000_000_000_000):
+            send("replay-before-connect", 1_709_999_996_000)
+            send("snapshot", 1_710_000_000_000, "snapshot")
+            send("stale", 1_709_999_930_000)
+            send("first", 1_709_999_999_000)
+            send("first", 1_709_999_999_000)
+            send("out-of-order", 1_709_999_998_000)
+            send("second", 1_710_000_000_000)
+        self.assertEqual(entity._triggered_events, [("knock_on_the_door", {}), ("knock_on_the_door", {})])
+        self.assertEqual(coordinator.data["door_event"], 3)
+
+
+class ExtendedRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reconnect_checks_health_and_restores_subscriptions(self):
+        manager = _manager(_Coordinator())
+        manager._stop_event = asyncio.Event()
+        manager._connected_event = asyncio.Event()
+        manager._set_sse_connected = Mock()
+        operations = []
+
+        async def stream():
+            operations.append("stream")
+            if operations.count("stream") == 2:
+                manager._stop_event.set()
+
+        async def check_health():
+            operations.append("health")
+
+        async def subscribe():
+            operations.append("subscribe")
+
+        manager._stream_events = stream
+        manager._check_health = check_health
+        manager._subscribe_all_resources = subscribe
+        with patch.object(push_module.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            await manager._listen_loop()
+        self.assertEqual(operations, ["stream", "health", "subscribe", "stream"])
+        manager._set_sse_connected.assert_called_once_with(False)
+        sleep.assert_awaited_once_with(1)
+
+    def test_live_lock_event_alone_subscribes_to_its_resource(self):
+        self.assertEqual(bridge_specs._collect_a100_pro_resources({"lock_live_door_event"}, "lock"), ["13.17.85"])
+
+    def test_leak_entity_state_and_voltage_conversion(self):
+        coordinator = _Coordinator()
+        specs = child_devices_module.build_child_entity_specs([
+            {"did": "fixture-leak", "parentDid": "fixture-hub", "model": "lumi.sensor_wleak.aq1"}
+        ], {})
+        specs = {spec["resource_id"]: spec for spec in specs}
+        leak = binary_sensor_module.AqaraGenericChildBinarySensor(coordinator, specs["3.1.85"])
+        voltage = sensor_module.AqaraGenericChildSensor(coordinator, specs["8.0.2008"])
+        battery = binary_sensor_module.AqaraGenericChildBinarySensor(coordinator, specs["8.0.9001"])
+        self.assertIsNone(leak.is_on)
+        self.assertIsNone(voltage.native_value)
+        self.assertIsNone(battery.is_on)
+        coordinator.data = {"3.1.85": "1", "8.0.2008": "3045", "8.0.9001": "1"}
+        self.assertTrue(leak.is_on)
+        self.assertTrue(battery.is_on)
+        self.assertAlmostEqual(voltage.native_value, 3.045)
+        coordinator.data = {"3.1.85": "invalid"}
+        self.assertIsNone(leak.is_on)
+        coordinator.data = {"3.1.85": "0"}
+        self.assertFalse(leak.is_on)
+
+
+class LeakReconciliationTests(unittest.IsolatedAsyncioTestCase):
+    def setup_leak(self, api=None):
+        did = "fixture-leak"
+        child = {"did": did, "parentDid": "fixture-hub", "model": "lumi.sensor_wleak.aq1"}
+        specs = child_devices_module.build_child_entity_specs([child], {})
+        coordinator = monitored_module.MonitoredCoordinator(
+            None, None, "leak", api, did, ["3.1.85", "8.0.2008"], specs
+        )
+        manager = _manager(_Coordinator())
+        manager._child_devices = {did: child}
+        manager._child_coordinators = {did: coordinator}
+        manager._child_resource_specs = {did: {spec["resource_id"]: spec for spec in specs}}
+        manager._child_state = {}
+        return coordinator, manager
+
+    def test_wet_then_dry_are_published_separately_even_if_times_match(self):
+        coordinator, manager = self.setup_leak()
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": value, "time": 100}
+            for value in (1, 0)
+        ])
+        self.assertEqual([data["3.1.85"] for data in coordinator.updates], [1, 0])
+
+    async def test_poll_does_not_replace_newer_push_but_updates_other_resources(self):
+        reading = asyncio.Event()
+        complete = asyncio.Event()
+
+        async def read(*_args):
+            reading.set()
+            await complete.wait()
+            return {"3.1.85": 0, "8.0.2008": "3045"}
+
+        coordinator, manager = self.setup_leak(SimpleNamespace(get_resource_values=read))
+        pending = asyncio.create_task(coordinator._async_update_data())
+        await reading.wait()
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1, "time": 100}
+        ])
+        complete.set()
+        state = await pending
+        self.assertEqual(state["3.1.85"], 1)
+        self.assertEqual(state["8.0.2008"], 3045)
+        diagnostics = coordinator.diagnostics()
+        self.assertTrue(diagnostics["last_cloud_read_ok"])
+        self.assertEqual(diagnostics["physical_device_freshness"], "unknown")
+        self.assertIsNotNone(diagnostics["last_valid_push_received"])
+
+    async def test_missing_leak_value_preserves_wet_and_failure_is_separate(self):
+        api = SimpleNamespace(get_resource_values=AsyncMock(return_value={"3.1.85": "invalid", "8.0.2008": 3045}))
+        coordinator, _manager_instance = self.setup_leak(api)
+        self.assertNotIn("3.1.85", await coordinator._async_update_data())
+        coordinator.data = {"3.1.85": 1}
+        state = await coordinator._async_update_data()
+        self.assertEqual(state["3.1.85"], 1)
+        api.get_resource_values.return_value = {"3.1.85": "invalid"}
+        with self.assertRaises(RuntimeError):
+            await coordinator._async_update_data()
+        self.assertFalse(coordinator.diagnostics()["last_cloud_read_ok"])
+        self.assertEqual(coordinator.data["3.1.85"], 1)
+
+    async def test_independent_scheduler_polls_despite_push_during_wait(self):
+        coordinator, manager = self.setup_leak()
+        coordinator.async_refresh = AsyncMock()
+
+        async def tick(_seconds):
+            if coordinator.async_refresh.await_count == 1:
+                manager._apply_events("batch", [
+                    {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}
+                ])
+                return
+            raise asyncio.CancelledError
+
+        with patch.object(monitored_module.asyncio, "sleep", side_effect=tick):
+            with self.assertRaises(asyncio.CancelledError):
+                await monitored_module.poll_monitored_devices([coordinator])
+        self.assertEqual(coordinator.async_refresh.await_count, 2)
+        self.assertIsNone(coordinator.update_interval)
+
+
+class CommissionedActuatorTests(unittest.IsolatedAsyncioTestCase):
+    def actuator(self, model, *capabilities):
+        did = "fixture-actuator"
+        options = {
+            actuators_module.CONF_COMMISSIONED_ACTUATORS: {
+                did: {"model": model, "capabilities": list(capabilities)}
+            }
+        }
+        api = SimpleNamespace(
+            res_write=AsyncMock(return_value={"code": 0}),
+            get_resource_values=AsyncMock(),
+        )
+        device = {"did": did, "model": model, "parentDid": "fixture-parent"}
+        actuator = actuators_module.AqaraActuator(api, device, SimpleNamespace(options=options), _Coordinator())
+        return actuator, api
+
+    async def test_default_setup_and_ungranted_actions_send_no_commands(self):
+        hub, api = self.actuator(actuators_module.M1S_CN_MODEL)
+        entry = SimpleNamespace(entry_id="entry")
+        hass = SimpleNamespace(data={siren_module.DOMAIN: {"entry": {"actuators": {hub.did: hub}}}})
+        add = Mock()
+        await siren_module.async_setup_entry(hass, entry, add)
+        add.assert_called_once_with([])
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await hub.play("alarm")
+
+        curtain, curtain_api = self.actuator(actuators_module.C3_MODEL)
+        cover = cover_module.AqaraC3Cover(curtain.coordinator, curtain.device, curtain)
+        self.assertEqual(cover._attr_supported_features, 0)
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await cover.async_open_cover()
+        for mock_api in (api, curtain_api):
+            mock_api.res_write.assert_not_awaited()
+            mock_api.get_resource_values.assert_not_awaited()
+
+    async def test_siren_validates_tone_volume_duration_and_never_exposes_off(self):
+        hub, api = self.actuator(
+            actuators_module.M1S_CN_MODEL, "alarm_play", "alarm_tone", "alarm_volume", "alarm_duration"
+        )
+        siren = siren_module.AqaraM1SSiren(hub)
+        self.assertTrue(siren._attr_supported_features & _SirenFeature.TURN_ON)
+        self.assertFalse(siren._attr_supported_features & _SirenFeature.TURN_OFF)
+        for invalid in (
+            {"tone": 21}, {"volume_level": float("nan")}, {"volume_level": 1.01},
+            {"duration": -1}, {"duration": 0}, {"duration": 11},
+        ):
+            with self.assertRaises(RuntimeError):
+                await siren.async_turn_on(**invalid)
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            await siren.async_turn_off()
+        api.res_write.assert_not_awaited()
+        api.get_resource_values.assert_not_awaited()
+
+    async def test_siren_checks_settings_and_rechecks_native_alarm_before_start(self):
+        hub, api = self.actuator(actuators_module.M1S_CN_MODEL, "alarm_play", "alarm_duration")
+        idle = {channel.status: 0 for channel in actuators_module.SOUND_CHANNELS.values()}
+        settings = {"14.1.85": 0, "14.1.1000": 10, "14.1.113": 1}
+        api.get_resource_values.side_effect = [
+            {**settings, **idle},
+            {**settings, **idle, "14.1.113": 2, "14.1.111": 1},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "active or its status is unknown"):
+            await hub.play("alarm", duration=2)
+        api.res_write.assert_awaited_once_with(
+            {"subjectId": hub.did, "data": {"14.1.113": 2}}, retry_on_auth=False
+        )
+
+    async def test_playback_starts_only_requested_channel_after_validated_idle_check(self):
+        for prefix, channel, tone in (("14.1", "alarm", 0), ("14.2", "doorbell", 0), ("14.3", "music", 10)):
+            with self.subTest(channel=channel):
+                hub, api = self.actuator(actuators_module.M1S_CN_MODEL, f"{channel}_play")
+                idle = {item.status: 0 for item in actuators_module.SOUND_CHANNELS.values()}
+                params = {f"{prefix}.85": tone, f"{prefix}.1000": 5, f"{prefix}.113": "2"}
+                api.get_resource_values.return_value = {**params, **idle}
+                await hub.play(channel)
+                api.res_write.assert_awaited_once_with(
+                    {"subjectId": hub.did, "data": {f"{prefix}.111": 1}}, retry_on_auth=False
+                )
+
+    async def test_curtain_features_and_payloads_require_individual_grants(self):
+        model = actuators_module.C3_MODEL
+        curtain, api = self.actuator(model, "cover_open", "cover_close", "cover_stop", "cover_position")
+        cover = cover_module.AqaraC3Cover(curtain.coordinator, curtain.device, curtain)
+        self.assertEqual(cover._attr_supported_features, 15)
+        api.get_resource_values.return_value = {"13.4.85": 2, "4.1.85": 1}
+        await cover.async_open_cover()
+        await cover.async_close_cover()
+        await cover.async_set_cover_position(position=45)
+        await cover.async_stop_cover()
+        self.assertEqual([call.args[0]["data"] for call in api.res_write.await_args_list],
+                         [{"14.2.85": 0}, {"14.2.85": 1}, {"1.1.85": 45}, {"14.2.85": 2}])
+        self.assertEqual(api.get_resource_values.await_count, 3)
+        api.get_resource_values.return_value = {"13.4.85": 3, "4.1.85": 1}
+        with self.assertRaisesRegex(RuntimeError, "obstructed"):
+            await cover.async_open_cover()
+        with self.assertRaisesRegex(RuntimeError, "integer"):
+            await cover.async_set_cover_position(position=True)
+        self.assertEqual(api.res_write.await_count, 4)
+
+    async def test_setting_requires_supported_range_and_readback(self):
+        curtain, api = self.actuator(actuators_module.C3_MODEL, "curtain_speed")
+        with self.assertRaisesRegex(RuntimeError, "Invalid"):
+            await curtain.set_setting("curtain_speed", 101)
+        api.get_resource_values.side_effect = [{"13.4.85": 2, "4.1.85": 1}, {"1.35.85": 35}]
+        await curtain.set_setting("curtain_speed", 35.0)
+        self.assertEqual(curtain.coordinator.refresh_requests, 1)
+        api.res_write.assert_awaited_once_with(
+            {"subjectId": curtain.did, "data": {"1.35.85": 35}}, retry_on_auth=False
+        )
+
+    async def test_partial_or_uncertain_motion_is_not_retried(self):
+        curtain, api = self.actuator(actuators_module.C3_MODEL, "cover_stop")
+        api.res_write.return_value = {"code": 0, "result": [{"resources": [{"statusCode": 42}]}]}
+        with self.assertRaisesRegex(RuntimeError, "complete command"):
+            await curtain.move_curtain("cover_stop")
+        api.res_write.assert_awaited_once()
+        api.res_write.reset_mock()
+        api.res_write.side_effect = TimeoutError
+        with self.assertRaisesRegex(RuntimeError, "outcome is unknown"):
+            await curtain.move_curtain("cover_stop")
+        api.res_write.assert_awaited_once()
+
+    async def test_diagnostics_share_no_credentials_or_device_identifier(self):
+        coordinator, manager = LeakReconciliationTests().setup_leak()
+        manager.diagnostics = Mock(return_value={"sse_connected": True})
+        entry = SimpleNamespace(entry_id="entry", data={"secret": "fixture-token"})
+        data = {"bridge_manager": manager, "child_coordinators": {"fixture-leak": coordinator}}
+        hass = SimpleNamespace(data={siren_module.DOMAIN: {"entry": data}})
+        reported = await diagnostics_module.async_get_config_entry_diagnostics(hass, entry)
+        self.assertTrue(reported["bridge"]["sse_connected"])
+        self.assertIsNone(reported["monitored_devices"][0]["last_cloud_read_ok"])
+        self.assertNotIn("fixture", json.dumps(reported))
+
+    async def test_grant_is_bound_to_model_and_rechecked_before_write(self):
+        curtain, api = self.actuator(actuators_module.C3_MODEL, "cover_open")
+        profile = curtain._entry.options[actuators_module.CONF_COMMISSIONED_ACTUATORS][curtain.did]
+        profile["model"] = actuators_module.M1S_CN_MODEL
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await curtain.move_curtain("cover_open")
+        api.get_resource_values.assert_not_awaited()
+
+        profile["model"] = actuators_module.C3_MODEL
+
+        async def read(*_args):
+            profile["capabilities"] = []
+            return {"13.4.85": 2, "4.1.85": 1}
+
+        api.get_resource_values.side_effect = read
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            await curtain.move_curtain("cover_open")
+        api.res_write.assert_not_awaited()
+
+
+class ProductionReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_poll_sweep_isolates_an_unexpected_device_failure(self):
+        failed = SimpleNamespace(async_refresh=AsyncMock(side_effect=ValueError("fixture")))
+        healthy = SimpleNamespace(async_refresh=AsyncMock())
+        with patch.object(monitored_module.asyncio, "sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await monitored_module.poll_monitored_devices([failed, healthy])
+        healthy.async_refresh.assert_awaited_once()
+
+    async def test_heartbeat_only_stream_has_read_timeout_and_discards_partial_eof(self):
+        from contextlib import asynccontextmanager
+
+        manager = _manager(_Coordinator())
+        manager._bridge_url = "http://fixture.invalid"
+        manager._bridge_token = "fixture"
+        manager._stop_event = asyncio.Event()
+        manager._connected_event = asyncio.Event()
+        manager._set_sse_connected = Mock()
+        manager._apply_events = Mock()
+
+        async def content():
+            for frame in (b': keepalive\n', b'event: heartbeat\n', b'\n',
+                          b'event: batch\n', b'data: {"events": []}\n'):
+                yield frame
+
+        @asynccontextmanager
+        async def get(_url, **kwargs):
+            self.assertEqual(kwargs["timeout"].sock_read, 90)
+            yield SimpleNamespace(status=200, content=content())
+
+        manager._session = SimpleNamespace(get=get)
+        with patch.object(push_module, "ClientTimeout", side_effect=SimpleNamespace):
+            await manager._stream_events()
+        self.assertIsNotNone(manager._last_stream_frame)
+        manager._apply_events.assert_not_called()
+
+    async def test_cached_cloud_dry_after_wet_does_not_close_alarm(self):
+        api = SimpleNamespace(get_resource_values=AsyncMock(return_value={"3.1.85": 0, "8.0.2008": 3045}))
+        coordinator, manager = LeakReconciliationTests().setup_leak(api)
+        coordinator.leak_journal = leaks_module.LeakJournal(Mock())
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}
+        ])
+        state = await coordinator._async_update_data()
+        self.assertEqual(state["3.1.85"], 1)
+        self.assertTrue(coordinator.leak_journal.unresolved("fixture-leak"))
+        coordinator.data = {}
+        restored = await coordinator._async_update_data()
+        self.assertNotIn("3.1.85", restored)
+        self.assertTrue(coordinator.leak_journal.unresolved("fixture-leak"))
+
+    async def test_light_and_playback_share_one_device_transaction(self):
+        controller, api = CommissionedActuatorTests().actuator(
+            actuators_module.M1S_CN_MODEL, "alarm_play"
+        )
+        sent_light = asyncio.Event()
+        release_light = asyncio.Event()
+        status = actuators_module.LIGHT_STATUS
+
+        async def read(_did, resources):
+            if tuple(resources) == (status,):
+                return {status: int(release_light.is_set())}
+            return {"14.1.85": 0, "14.1.1000": 5, "14.1.113": 1, "14.1.111": 0, "14.2.111": 0, "14.3.111": 0}
+
+        async def write(payload, **_kwargs):
+            if status in payload["data"]:
+                sent_light.set()
+                await release_light.wait()
+            return {"code": 0}
+
+        api.get_resource_values.side_effect = read
+        api.res_write.side_effect = write
+        light = asyncio.create_task(controller.set_light({status: 1}))
+        await sent_light.wait()
+        alarm = asyncio.create_task(controller.play("alarm"))
+        await asyncio.sleep(0)
+        api.res_write.assert_awaited_once()
+        release_light.set()
+        await asyncio.gather(light, alarm)
+        self.assertEqual([call.args[0]["data"] for call in api.res_write.await_args_list], [{status: 1}, {"14.1.111": 1}])
+        self.assertEqual(controller.command_outcome, "accepted_unconfirmed")

@@ -8,12 +8,14 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.number import NumberEntity
 
 from .const import DOMAIN, G2H_PRO_DEVICE_LABEL, G410_DEVICE_LABEL, G4_DEVICE_LABEL, G3_MODEL, G3_DEVICE_LABEL, M100_DEVICE_LABEL, M200_DEVICE_LABEL, M3_DEVICE_LABEL
 from .bridge_specs import g410_specs_for_model
 from .numbers import ALL_NUMBERS_DEF, G2H_PRO_NUMBERS_DEF, G410_NUMBERS_DEF, G4_NUMBERS_DEF, M100_NUMBERS_DEF, M200_NUMBERS_DEF, M3_NUMBERS_DEF
+from .actuators import SETTINGS, AqaraActuatorEntity
 from .api import AqaraApi
 from .device_info import build_device_info
 
@@ -123,6 +125,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             number = AqaraNumber(coordinator, api, did, name, number_def, model, M200_DEVICE_LABEL)
             entities.append(number)
 
+    entities.extend(
+        AqaraCommissionedNumber(actuator, key)
+        for actuator in data.get("actuators", {}).values()
+        for key, setting in SETTINGS[actuator.model].items()
+        if not setting.options and actuator.enabled(key)
+    )
     async_add_entities(entities)
 
 class AqaraNumber(CoordinatorEntity, NumberEntity):
@@ -187,3 +195,22 @@ class AqaraNumber(CoordinatorEntity, NumberEntity):
             return
         self._native_value = float(raw)
         self.async_write_ha_state()
+
+
+
+class AqaraCommissionedNumber(AqaraActuatorEntity, NumberEntity):
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_step = 1
+
+    def __init__(self, actuator, key: str) -> None:
+        self._setting = SETTINGS[actuator.model][key]
+        super().__init__(actuator, key, self._setting.label)
+        self._attr_native_min_value = self._setting.minimum
+        self._attr_native_max_value = self._setting.maximum
+
+    @property
+    def native_value(self) -> int | None:
+        return self._setting.decode((self.coordinator.data or {}).get(self._setting.resource_id))
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.actuator.set_setting(self.capability, value)

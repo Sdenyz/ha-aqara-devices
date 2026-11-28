@@ -74,6 +74,108 @@ SMOKE_SENSOR_RESOURCE_SPEC_OVERRIDES = {
 }
 
 
+LEAK_MODEL = "lumi.sensor_wleak.aq1"
+LEAK_STATUS = "3.1.85"
+UNRESOLVED_LEAK_SUFFIX = "_unresolved"
+
+
+# Confirmed reads for these models do not depend on the dynamic catalog's access flags.
+MONITORING_RESOURCES = {
+    LEAK_MODEL: {
+        LEAK_STATUS: ("water_leak", "binary_sensor", "moisture", True, 0, 1, None, None),
+        "8.0.2007": ("zigbee_link_quality", "sensor", None, True, 0, 255, None, None),
+        "8.0.2008": ("battery_voltage", "sensor", "voltage", True, 1, None, "V", 0.001),
+        "8.0.9001": ("low_battery_alarm", "binary_sensor", "battery", True, 0, 1, None, None),
+        "8.0.2041": ("reported_model", "sensor", None, False, None, None, None, None),
+    },
+    "lumi.gateway.acn004": {
+        "14.1.85": ("m1s_alarm_tone", "sensor", None, False, None, None, None, None),
+        "14.1.113": ("m1s_alarm_duration", "sensor", None, False, None, None, None, None),
+        "14.1.1000": ("m1s_alarm_volume", "sensor", None, False, None, None, None, None),
+        "14.1.111": ("alarm_playback", "sensor", None, True, None, None, None, None),
+        "14.2.85": ("m1s_doorbell_tone", "sensor", None, False, None, None, None, None),
+        "14.2.113": ("m1s_doorbell_duration", "sensor", None, False, None, None, None, None),
+        "14.2.1000": ("m1s_doorbell_volume", "sensor", None, False, None, None, None, None),
+        "14.2.111": ("doorbell_playback", "sensor", None, True, None, None, None, None),
+        "14.3.85": ("m1s_music_tone", "sensor", None, False, None, None, None, None),
+        "14.3.113": ("m1s_music_duration", "sensor", None, False, None, None, None, None),
+        "14.3.1000": ("m1s_music_volume", "sensor", None, False, None, None, None, None),
+        "14.3.111": ("music_playback", "sensor", None, True, None, None, None, None),
+        "14.7.111": ("night_light_internal", None, None, True, 0, 3, None, None),
+        "14.7.85": ("night_light_internal", None, None, True, 0, 0xFFFFFFFF, None, None),
+        "14.7.1006": ("night_light_internal", None, None, True, 0, 100, None, None),
+        "14.11.85": ("m1s_system_volume", "sensor", None, False, None, None, None, None),
+        "8.0.2026": ("wifi_signal", "sensor", "signal_strength", True, None, 0, "dBm", None),
+    },
+    "lumi.curtain.acn04": {
+        "1.1.85": ("curtain_position", None, None, True, 0, 100, "%", None),
+        "13.4.85": ("curtain_operation", "sensor", None, True, 0, 3, None, None),
+        "4.1.85": ("curtain_calibrated", "binary_sensor", None, True, 0, 1, None, None),
+        "0.1.85": ("curtain_travel_time", "sensor", "duration", True, 0, None, "s", None),
+        "8.0.2007": ("zigbee_link_quality", "sensor", None, True, 0, 255, None, None),
+        "8.0.8112": ("curtain_opening_side", "sensor", None, True, 1, 3, None, None),
+        "4.2.85": ("curtain_polarity", "sensor", None, True, 0, 1, None, None),
+        "1.35.85": ("curtain_speed", "sensor", None, True, 1, 100, None, None),
+        "4.3.85": ("curtain_hand_pull", "binary_sensor", None, True, 0, 1, None, None),
+    },
+}
+VIRTUAL_CURTAIN_MODEL = "app.group.curtain"
+
+
+def parse_monitoring_value(raw: Any, bounds: tuple[int | None, int | None]) -> int | None:
+    """Parse integral API scalars without interpreting missing data as zero."""
+    if type(raw) is int:
+        value = raw
+    elif isinstance(raw, str):
+        try:
+            value = int(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    minimum, maximum = bounds
+    if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+        return None
+    return value
+
+
+def validate_monitoring_values(values: dict[str, Any], specs: list[dict[str, Any]]) -> dict[str, Any]:
+    validated = {}
+    for spec in specs:
+        key = spec["resource_id"]
+        raw = values.get(key)
+        bounds = spec.get("value_bounds")
+        value = parse_monitoring_value(raw, bounds) if bounds is not None else raw
+        if value is not None:
+            validated[key] = value
+    return validated
+
+
+def _monitoring_spec(child: dict[str, Any], resource_id: str, definition: tuple) -> dict[str, Any]:
+    key, platform, device_class, enabled, minimum, maximum, unit, scale = definition
+    spec = _resource_to_spec(child, {"resourceId": resource_id, "access": 3})
+    assert spec is not None
+    spec.update(
+        platform=platform,
+        internal=platform is None,
+        translation_key=key,
+        device_class=device_class,
+        enabled_default=enabled,
+        unit=unit,
+        scale=scale,
+        diagnostic=key not in {"water_leak", "curtain_position"},
+        poll_when_connected=True,
+    )
+    if key != "reported_model":
+        spec["value_bounds"] = (minimum, maximum)
+    if key in {"battery_voltage", "wifi_signal", "zigbee_link_quality", "curtain_position"}:
+        spec["state_class"] = "measurement"
+    if key == "battery_voltage":
+        spec["suggested_display_precision"] = 3
+    return spec
+
+
 def _has_value(value: Any) -> bool:
     return value is not None and str(value).strip() != ""
 
@@ -261,19 +363,21 @@ def _resource_id(resource: dict[str, Any]) -> str:
     return "" if value is None else str(value).strip()
 
 
+def _catalog_matches_model(item: dict[str, Any], model: str) -> bool:
+    return all(item.get(key) in (None, "", model) for key in ("model", "modelId", "modelID"))
+
+
 def _resource_to_spec(child: dict[str, Any], resource: dict[str, Any]) -> dict[str, Any] | None:
     resource_id = _resource_id(resource)
     if not resource_id:
-        _LOGGER.debug("Ignoring Aqara child resource without resourceId: child=%s resource=%s", child.get("did"), resource)
+        _LOGGER.debug("Ignoring Aqara child resource without resourceId")
         return None
 
     readable, writable, reportable = _access_flags(resource)
     if not readable:
         _LOGGER.debug(
-            "Ignoring Aqara child resource because it is not readable: child=%s resource=%s access=%s",
-            child.get("did"),
+            "Ignoring unreadable Aqara child resource %s",
             resource_id,
-            resource.get("access"),
         )
         return None
 
@@ -301,7 +405,7 @@ def _resource_to_spec(child: dict[str, Any], resource: dict[str, Any]) -> dict[s
         "unit": _native_unit(resource),
         "platform": platform,
         "did": str(child["did"]),
-        "parent_did": str(child["parentDid"]),
+        "parent_did": str(child.get("parentDid") or ""),
         "model": model,
         "device_name": str(child.get("deviceName") or child.get("did") or ""),
         "firmware_version": child.get("firmwareVersion"),
@@ -319,8 +423,7 @@ def _resource_to_spec(child: dict[str, Any], resource: dict[str, Any]) -> dict[s
     if model == SMOKE_SENSOR_MODEL:
         spec.update(SMOKE_SENSOR_RESOURCE_SPEC_OVERRIDES.get(resource_id, {}))
     _LOGGER.debug(
-        "Mapped Aqara child resource: child=%s resource=%s platform=%s readable=%s writable=%s reportable=%s enabled_default=%s",
-        child.get("did"),
+        "Mapped Aqara child resource: resource=%s platform=%s readable=%s writable=%s reportable=%s enabled_default=%s",
         resource_id,
         platform,
         readable,
@@ -344,13 +447,32 @@ def build_child_entity_specs(
         if not did or did in skip_dids:
             continue
         model = str(child.get("model") or "").strip()
-        resources = _flatten_resource_info(resource_info_by_model.get(model)) if model else []
-        if not resources:
-            _LOGGER.debug("No Aqara child resource info available for child=%s model=%s", did, model)
+        if model == VIRTUAL_CURTAIN_MODEL:
             continue
+        if definitions := MONITORING_RESOURCES.get(model):
+            specs.extend(
+                _monitoring_spec(child, resource_id, definition)
+                for resource_id, definition in definitions.items()
+            )
+            continue
+
+        catalog = resource_info_by_model.get(model)
+        if isinstance(catalog, dict) and not _catalog_matches_model(catalog, model):
+            continue
+        resources = _flatten_resource_info(catalog) if model else []
+        if not resources:
+            _LOGGER.debug("No Aqara child resource info available for model %s", model)
+            continue
+        seen = set()
         for resource in resources:
+            if not _catalog_matches_model(resource, model):
+                continue
+            resource_id = _resource_id(resource)
+            if resource_id in seen:
+                continue
             spec = _resource_to_spec(child, resource)
             if spec is not None:
+                seen.add(resource_id)
                 specs.append(spec)
 
     return specs
@@ -382,7 +504,12 @@ def child_enabled_resource_ids(
         if reportable is not None and bool(spec.get("reportable")) != reportable:
             continue
         unique_id = str(spec.get("unique_id") or "")
-        if unique_id in enabled_unique_ids or (
+        alarm_enabled = (
+            spec.get("model") == LEAK_MODEL
+            and spec.get("resource_id") == LEAK_STATUS
+            and f"{unique_id}{UNRESOLVED_LEAK_SUFFIX}" in enabled_unique_ids
+        )
+        if spec.get("internal") or unique_id in enabled_unique_ids or alarm_enabled or (
             known_unique_ids is not None
             and spec.get("enabled_default", False)
             and unique_id not in known_unique_ids
@@ -425,11 +552,7 @@ def child_polling_required_dids(
 ) -> set[str]:
     required: set[str] = set()
     for did, specs in child_specs_by_did(child_entity_specs).items():
-        if child_enabled_resource_ids(
-            enabled_unique_ids,
-            specs,
-            known_unique_ids=known_unique_ids,
-            reportable=False,
-        ):
+        polling_specs = [spec for spec in specs if spec.get("poll_when_connected") or not spec.get("reportable")]
+        if child_enabled_resource_ids(enabled_unique_ids, polling_specs, known_unique_ids=known_unique_ids):
             required.add(did)
     return required

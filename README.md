@@ -185,3 +185,7 @@ Thanks also to Aqara support for their help and information; this project is com
 ## Missing translation
 
 Want to see your language? Open an issue or submit a PR with new entries under `custom_components/ha_aqara_devices/translations/`.
+
+Development and hardware acceptance for the fork are documented in [HA08 Aqara Devices Extended](docs/ha08-aqara-devices-extended.md).
+
+Task 003 review and test procedures are in [production readiness](docs/ha08-production-readiness.md) and the [hardware acceptance checklist](docs/ha08-hardware-acceptance.md).

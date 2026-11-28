@@ -64,7 +64,24 @@
         }
     },
     "entity": {
+    "light": {
+      "m1s_night_light": {
+        "name": "Ночник"
+      }
+    },
         "binary_sensor": {
+            "unresolved_leak": {
+                "name": "Не закрыта тревога о протечке"
+            },
+      "water_leak": {
+        "name": "Протечка воды"
+      },
+      "curtain_calibrated": {
+        "name": "Ход откалиброван"
+      },
+      "curtain_hand_pull": {
+        "name": "Запуск вручную"
+      },
             "night_vision": {
                 "name": "Ночное видение"
             },
@@ -133,11 +150,100 @@
             }
         },
         "event": {
+      "a100_pro_live_door_event": {
+        "name": "Событие двери в реальном времени",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "door_opened": "Дверь открыта",
+              "door_closed": "Дверь закрыта",
+              "timeout_without_closing": "Тайм-аут закрытия",
+              "knock_on_the_door": "Стук",
+              "attempted_break_in": "Попытка взлома",
+              "door_ajar": "Дверь приоткрыта"
+            }
+          }
+        }
+      },
             "face_recognition_event": {
                 "name": "Событие распознавания лица"
             }
         },
         "sensor": {
+            "engineering_status": {
+                "name": "Состояние интеграции",
+                "state": {
+                    "initializing": "Инициализация",
+                    "degraded": "Сбой связи",
+                    "ready": "Готово"
+                }
+            },
+      "m1s_alarm_tone": {
+        "name": "Номер мелодии тревоги"
+      },
+      "m1s_alarm_duration": {
+        "name": "Настройка длительности тревоги"
+      },
+      "m1s_alarm_volume": {
+        "name": "Настройка громкости тревоги"
+      },
+      "m1s_doorbell_tone": {
+        "name": "Номер мелодии звонка"
+      },
+      "m1s_doorbell_duration": {
+        "name": "Настройка длительности звонка"
+      },
+      "m1s_doorbell_volume": {
+        "name": "Настройка громкости звонка"
+      },
+      "m1s_music_tone": {
+        "name": "Номер мелодии музыки"
+      },
+      "m1s_music_duration": {
+        "name": "Настройка длительности музыки"
+      },
+      "m1s_music_volume": {
+        "name": "Настройка громкости музыки"
+      },
+      "m1s_system_volume": {
+        "name": "Настройка системной громкости"
+      },
+      "zigbee_link_quality": {
+        "name": "Качество связи Zigbee"
+      },
+      "reported_model": {
+        "name": "Модель по данным Aqara"
+      },
+      "alarm_playback": {
+        "name": "Статус воспроизведения тревоги"
+      },
+      "doorbell_playback": {
+        "name": "Статус воспроизведения звонка"
+      },
+      "music_playback": {
+        "name": "Статус воспроизведения музыки"
+      },
+      "wifi_signal": {
+        "name": "Уровень сигнала Wi-Fi"
+      },
+      "curtain_position": {
+        "name": "Открытие штор"
+      },
+      "curtain_operation": {
+        "name": "Статус работы мотора"
+      },
+      "curtain_travel_time": {
+        "name": "Время полного хода"
+      },
+      "curtain_opening_side": {
+        "name": "Сторона открытия"
+      },
+      "curtain_polarity": {
+        "name": "Полярность движения"
+      },
+      "curtain_speed": {
+        "name": "Скорость мотора"
+      },
             "gateway_time_zone": {
                 "name": "Часовой пояс шлюза"
             },
@@ -586,7 +692,19 @@
         }
     },
     "options": {
+        "abort": {
+            "no_actuators": "Поддерживаемые приводы Aqara не обнаружены."
+        },
         "step": {
+            "actuators": {
+                "title": "Пусконаладка приводов",
+                "data": {"device": "Устройство"}
+            },
+            "actuator_capabilities": {
+                "title": "Пусконаладка приводов",
+                "description": "Используйте изолированное тестовое устройство. Каждый пункт разрешает неподтверждённую команду на этом устройстве. Снимите отметку, чтобы отозвать разрешение.",
+                "data": {"capabilities": "Разрешённые команды"}
+            },
             "account_bridge": {},
             "init": {
                 "title": "Aqara Devices",
@@ -594,7 +712,8 @@
                 "menu_options": {
                     "account_bridge": "Account and bridge",
                     "go2rtc": "go2rtc",
-                    "camera_streams": "Camera streams"
+                    "camera_streams": "Camera streams",
+                    "actuators": "Пусконаладка приводов"
                 }
             },
             "camera_streams": {
