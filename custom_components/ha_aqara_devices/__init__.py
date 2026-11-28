@@ -83,16 +83,16 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         api = _api_for_pairing_hub(hass, did)
         response = await api.open_device_connect(did)
         if str(response.get("code")) != "0":
-            raise HomeAssistantError(f"Failed to open Aqara pairing mode for {did}: {response}")
-        _LOGGER.info("Opened Aqara pairing mode for %s", did)
+            raise HomeAssistantError("Failed to open Aqara pairing mode")
+        _LOGGER.info("Opened Aqara pairing mode")
 
     async def _handle_close_pairing_mode(call: ServiceCall) -> None:
         did = str(call.data[ATTR_DID]).strip()
         api = _api_for_pairing_hub(hass, did)
         response = await api.close_device_connect(did)
         if str(response.get("code")) != "0":
-            raise HomeAssistantError(f"Failed to close Aqara pairing mode for {did}: {response}")
-        _LOGGER.info("Closed Aqara pairing mode for %s", did)
+            raise HomeAssistantError("Failed to close Aqara pairing mode")
+        _LOGGER.info("Closed Aqara pairing mode")
 
     hass.services.async_register(
         DOMAIN,
@@ -316,6 +316,7 @@ def _setup_child_coordinators(
     child_entity_specs: list[dict[str, Any]],
     enabled_unique_ids: set[str],
     known_unique_ids: set[str],
+    leak_journal=None,
 ) -> tuple[dict[str, DataUpdateCoordinator], dict[str, list[str]]]:
     from .monitored import MonitoredCoordinator
 
@@ -326,7 +327,7 @@ def _setup_child_coordinators(
         resource_ids_by_did[did] = resource_ids
         if any(spec.get("poll_when_connected") for spec in specs):
             coordinators[did] = MonitoredCoordinator(
-                hass, _LOGGER, f"{DOMAIN}-child-state-{did}", api, did, resource_ids, specs, entry=entry
+                hass, _LOGGER, f"{DOMAIN}-child-state-{did}", api, did, resource_ids, specs, entry=entry, leak_journal=leak_journal
             )
         else:
             coordinators[did] = _create_resilient_coordinator(
@@ -733,6 +734,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except Exception as e:
         raise ConfigEntryNotReady(f"Aqara setup not ready ({type(e).__name__})") from None
 
+    bridge_url = _entry_bridge_value(entry, CONF_BRIDGE_URL, DEFAULT_BRIDGE_URL)
+    bridge_token = _entry_bridge_value(entry, CONF_BRIDGE_TOKEN)
+    if not bridge_url or not bridge_token:
+        raise ConfigEntryNotReady("Aqara bridge configuration missing. Update the integration options.")
+
+    from homeassistant.helpers.storage import Store
+    from .leaks import LeakJournal
+
+    leak_store = Store(hass, 1, f"{DOMAIN}.leaks.{entry.entry_id}", private=True)
+    leak_journal = LeakJournal(leak_store, await leak_store.async_load())
+
     camera_coordinators = _setup_device_state_coordinators(hass, api, cameras, "camera-state", G3_STATE_SPECS)
     g2h_pro_coordinators = _setup_device_state_coordinators(
         hass,
@@ -784,12 +796,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         child_entity_specs,
         enabled_unique_ids,
         known_unique_ids,
+        leak_journal,
     )
-
-    bridge_url = _entry_bridge_value(entry, CONF_BRIDGE_URL, DEFAULT_BRIDGE_URL)
-    bridge_token = _entry_bridge_value(entry, CONF_BRIDGE_TOKEN)
-    if not bridge_url or not bridge_token:
-        raise ConfigEntryNotReady("Aqara bridge configuration missing. Update the integration options.")
 
     from .actuators import CAPABILITIES, SETTINGS, AqaraActuator
 
@@ -801,6 +809,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_data = {
         "api": api,
         "actuators": actuators,
+        "leak_journal": leak_journal,
         "cameras": cameras,
         "g2h_pro_cameras": g2h_pro_cameras,
         "g410_doorbells": g410_doorbells,
@@ -1010,5 +1019,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if bridge_manager is not None:
         await bridge_manager.async_stop()
 
+    if entry_data is not None and (journal := entry_data.get("leak_journal")) is not None:
+        await journal.async_flush()
     domain_data.pop(entry.entry_id, None)
     return True

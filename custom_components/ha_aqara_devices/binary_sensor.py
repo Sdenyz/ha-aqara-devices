@@ -16,7 +16,7 @@ from homeassistant.helpers.update_coordinator import (
 
 from .binary_sensors import ALL_BINARY_SENSORS_DEF, G410_BINARY_SENSORS_DEF, G4_BINARY_SENSORS_DEF, M100_BINARY_SENSORS_DEF, M200_BINARY_SENSORS_DEF, M3_BINARY_SENSORS_DEF
 from .bridge_specs import g410_specs_for_model
-from .child_devices import CHILD_BINARY_SENSOR_PLATFORM, parse_monitoring_value
+from .child_devices import CHILD_BINARY_SENSOR_PLATFORM, LEAK_STATUS, parse_monitoring_value
 from .const import (
     DOMAIN,
     FP2_DEVICE_LABEL,
@@ -253,6 +253,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         if coordinator is None:
             continue
         entities.append(AqaraGenericChildBinarySensor(coordinator, spec))
+        if spec["resource_id"] == LEAK_STATUS and getattr(coordinator, "leak_journal", None) is not None:
+            entities.append(AqaraUnresolvedLeak(coordinator, spec))
 
     async_add_entities(entities)
 
@@ -561,3 +563,26 @@ class AqaraGenericChildBinarySensor(CoordinatorEntity, BinarySensorEntity):
             value = parse_monitoring_value(raw, bounds)
             return None if value is None else bool(value)
         return self._truthy(raw)
+
+
+class AqaraUnresolvedLeak(AqaraGenericChildBinarySensor):
+    """Historical alarm retained independently of moisture telemetry."""
+
+    def __init__(self, coordinator, spec):
+        super().__init__(coordinator, spec)
+        self._attr_unique_id = f"{spec['unique_id']}_unresolved"
+        self._attr_translation_key = "unresolved_leak"
+        self._attr_device_class = BinarySensorDeviceClass.PROBLEM
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.leak_journal.unresolved(self._spec["did"])
+
+    @property
+    def extra_state_attributes(self) -> None:
+        return None

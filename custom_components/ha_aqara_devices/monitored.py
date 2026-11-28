@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from datetime import UTC, datetime
 from inspect import signature
 from typing import Any
@@ -20,7 +22,7 @@ class MonitoredCoordinator(DataUpdateCoordinator):
 
     independent_polling = True
 
-    def __init__(self, hass, logger, name, api, did, resource_ids, specs, *, entry=None):
+    def __init__(self, hass, logger, name, api, did, resource_ids, specs, *, entry=None, leak_journal=None):
         kwargs = {"name": name}
         # Home Assistant 2024.6 predates the explicit config_entry parameter.
         if "config_entry" in signature(DataUpdateCoordinator.__init__).parameters:
@@ -31,11 +33,13 @@ class MonitoredCoordinator(DataUpdateCoordinator):
         self.resource_ids = resource_ids
         self._specs = {spec["resource_id"]: spec for spec in specs}
         self.model = specs[0]["model"]
+        self.leak_journal = leak_journal if self.model == LEAK_MODEL else None
         self._poll_lock = asyncio.Lock()
         self._push_revisions: dict[str, object] = {}
         self._push_times: dict[str, int] = {}
         self.last_push_received: str | None = None
         self.last_cloud_attempt: str | None = None
+        self.last_cloud_failure: str | None = None
         self.last_cloud_success: str | None = None
         self.last_cloud_read_ok: bool | None = None
 
@@ -43,10 +47,14 @@ class MonitoredCoordinator(DataUpdateCoordinator):
         bounds = self._specs[resource_id].get("value_bounds")
         if value is None or (bounds is not None and parse_monitoring_value(value, bounds) is None):
             return False
-        timestamp = parse_monitoring_value(timestamp, (1, None))
-        if timestamp is not None:
-            if timestamp < self._push_times.get(resource_id, 0):
+        timestamp = parse_monitoring_value(timestamp, (1, time.time_ns() // 1_000_000 + 5_000))
+        if timestamp is not None and timestamp < self._push_times.get(resource_id, 0):
+            return False
+        if resource_id == LEAK_STATUS and self.leak_journal is not None:
+            moisture = parse_monitoring_value(value, (0, 1))
+            if moisture is None or not self.leak_journal.observe(self._did, moisture, timestamp):
                 return False
+        if timestamp is not None:
             self._push_times[resource_id] = timestamp
         self._push_revisions[resource_id] = object()
         self.last_push_received = datetime.now(UTC).isoformat()
@@ -67,9 +75,11 @@ class MonitoredCoordinator(DataUpdateCoordinator):
                     raise UpdateFailed("Aqara device returned no valid monitored values")
             except AqaraAuthError as err:
                 self.last_cloud_read_ok = False
+                self.last_cloud_failure = datetime.now(UTC).isoformat()
                 raise ConfigEntryAuthFailed(str(err)) from err
             except Exception as err:
                 self.last_cloud_read_ok = False
+                self.last_cloud_failure = datetime.now(UTC).isoformat()
                 raise UpdateFailed(f"Aqara monitored read failed ({type(err).__name__})") from None
             self.last_cloud_read_ok = True
             self.last_cloud_success = datetime.now(UTC).isoformat()
@@ -80,6 +90,12 @@ class MonitoredCoordinator(DataUpdateCoordinator):
             for key in requested:
                 if self._push_revisions.get(key) is not before.get(key) and key in current:
                     values[key] = current[key]
+            if self.leak_journal is not None:
+                moisture = values.get(LEAK_STATUS)
+                if moisture == 1:
+                    self.leak_journal.observe(self._did, moisture)
+                elif moisture == 0 and self.leak_journal.unresolved(self._did):
+                    values.pop(LEAK_STATUS)
             if self.model == LEAK_MODEL and current.get(LEAK_STATUS) == 1:
                 values.setdefault(LEAK_STATUS, 1)
             return {**values, "last_successful_cloud_read": self.last_cloud_success}
@@ -89,6 +105,7 @@ class MonitoredCoordinator(DataUpdateCoordinator):
             "model": self.model,
             "last_cloud_attempt": self.last_cloud_attempt,
             "last_cloud_success": self.last_cloud_success,
+            "last_cloud_failure": self.last_cloud_failure,
             "last_cloud_read_ok": self.last_cloud_read_ok,
             "last_valid_push_received": self.last_push_received,
             "physical_device_freshness": "unknown",
@@ -96,8 +113,16 @@ class MonitoredCoordinator(DataUpdateCoordinator):
 
 
 async def poll_monitored_devices(coordinators) -> None:
-    """Poll independently of SSE and serialize the per-entry cloud sweep."""
+    """Poll independently of SSE, with at most three devices in flight."""
+    limit = asyncio.Semaphore(3)
+
+    async def refresh(coordinator):
+        async with limit:
+            try:
+                await coordinator.async_refresh()
+            except Exception as err:
+                logging.getLogger(__name__).warning("Aqara poll failed (%s)", type(err).__name__)
+
     while True:
-        for coordinator in coordinators:
-            await coordinator.async_refresh()
+        await asyncio.gather(*(refresh(coordinator) for coordinator in coordinators))
         await asyncio.sleep(BRIDGE_SANITY_INTERVAL_SECONDS)

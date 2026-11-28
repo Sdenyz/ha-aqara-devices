@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
@@ -107,6 +108,29 @@ class AqaraAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(auth_updates[-1]["access_token"], "new-access")
         self.assertEqual(auth_updates[-1]["refresh_token"], "refresh-token")
         self.assertEqual(auth_updates[-1]["open_id"], "open-id")
+
+    async def test_simultaneous_rejections_renew_one_token(self):
+        session = _Session([
+            {"code": 0, "result": {"accessToken": "new-access", "expiresIn": "3600"}},
+        ])
+        api = api_module.AqaraApi(
+            "EU", session, app_id="app-id", app_key="app-key", key_id="key-id",
+            access_token="old-access", refresh_token="refresh-token",
+        )
+        await asyncio.gather(*(
+            api.refresh_access_token(force=True, rejected_token="old-access") for _ in range(4)
+        ))
+        self.assertEqual(len(session.requests), 1)
+
+    async def test_mutation_is_not_replayed_after_auth_error(self):
+        session = _Session([{"code": 108}])
+        api = api_module.AqaraApi(
+            "EU", session, app_id="app-id", app_key="app-key", key_id="key-id",
+            access_token="old-access", refresh_token="refresh-token",
+        )
+        with self.assertRaises(api_module.AqaraAuthError):
+            await api.res_write({"subjectId": "fixture", "data": {"fixture-resource": 1}})
+        self.assertEqual(len(session.requests), 1)
 
     async def test_code_108_from_refresh_requires_reauthentication(self):
         session = _Session(

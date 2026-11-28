@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import hashlib
 import json
@@ -117,6 +118,8 @@ class AqaraApi:
         self._expires_at = float(expires_at) if expires_at else None
         self._auth_updated_callback = auth_updated_callback
         self._refresh_lock = asyncio.Lock()
+        self._request_slots = asyncio.Semaphore(4)
+        self.last_request_ok: bool | None = None
 
     @property
     def access_token(self) -> str | None:
@@ -228,6 +231,16 @@ class AqaraApi:
         if self.token_expiring_soon(margin_seconds):
             await self.refresh_access_token()
 
+    @staticmethod
+    def _retry_after_seconds(value: str) -> float:
+        if value.isascii() and value.isdecimal() and len(value) <= 9:
+            return int(value)
+        try:
+            date = parsedate_to_datetime(value)
+            return max(0, date.timestamp() - time.time()) if date.tzinfo else 0
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
     async def _open_request(
         self,
         intent: str,
@@ -252,18 +265,28 @@ class AqaraApi:
             intent,
             authenticated,
         )
-        async with self._session.post(url, data=body, headers=self._open_headers(access_token)) as resp:
-            if resp.status == 429:
-                retry_after = str(getattr(resp, "headers", {}).get("Retry-After", ""))
-                delay = int(retry_after) if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 9 else 0
-                self._rate_limited_until = max(
-                    self._rate_limited_until, time.monotonic() + max(delay, self._rate_limit_delay)
-                )
-                self._rate_limit_delay = min(self._rate_limit_delay * 2, 300)
-                raise RuntimeError("Aqara API rate limit reached")
-            response_data = await self._decode_response(resp)
-            if time.monotonic() >= self._rate_limited_until:
-                self._rate_limit_delay = 30
+        try:
+            async with asyncio.timeout(15), self._request_slots:
+                if time.monotonic() < self._rate_limited_until:
+                    raise RuntimeError("Aqara API rate-limit cooldown is active")
+                async with self._session.post(url, data=body, headers=self._open_headers(access_token)) as resp:
+                    if resp.status == 429:
+                        retry_after = str(getattr(resp, "headers", {}).get("Retry-After", ""))
+                        delay = self._retry_after_seconds(retry_after)
+                        self._rate_limited_until = max(
+                            self._rate_limited_until, time.monotonic() + max(delay, self._rate_limit_delay)
+                        )
+                        self._rate_limit_delay = min(self._rate_limit_delay * 2, 300)
+                        raise RuntimeError("Aqara API rate limit reached")
+                    response_data = await self._decode_response(resp)
+                    if time.monotonic() >= self._rate_limited_until:
+                        self._rate_limit_delay = 30
+        except Exception:
+            self.last_request_ok = False
+            raise
+        self.last_request_ok = isinstance(response_data, dict) and str(response_data.get("code")) == "0"
+        if not isinstance(response_data, dict):
+            raise RuntimeError("Aqara API returned an invalid response")
         _LOGGER.debug(
             "Aqara Open API response: intent=%s status=%s",
             intent,
@@ -272,7 +295,7 @@ class AqaraApi:
 
         if authenticated and retry_on_auth and self._is_auth_error(response_data):
             _LOGGER.debug("Aqara Open API auth retry triggered for intent=%s", intent)
-            await self.refresh_access_token(force=True)
+            await self.refresh_access_token(force=True, rejected_token=access_token)
             return await self._open_request(intent, data, authenticated=True, retry_on_auth=False)
 
         if authenticated and self._is_auth_error(response_data):
@@ -317,8 +340,10 @@ class AqaraApi:
         )
         return data
 
-    async def refresh_access_token(self, force: bool = False) -> Any:
+    async def refresh_access_token(self, force: bool = False, *, rejected_token: str | None = None) -> Any:
         async with self._refresh_lock:
+            if rejected_token is not None and rejected_token != self._access_token:
+                return {"code": 0, "result": self.export_auth()}
             if not force and not self.token_expiring_soon():
                 return {"code": 0, "result": self.export_auth()}
             if not self._refresh_token:
@@ -340,7 +365,11 @@ class AqaraApi:
             )
             return data
 
-    async def res_write(self, payload: dict, *, retry_on_auth: bool = True) -> Any:
+    @property
+    def rate_limited(self) -> bool:
+        return time.monotonic() < self._rate_limited_until
+
+    async def res_write(self, payload: dict, *, retry_on_auth: bool = False) -> Any:
         subject_id = payload["subjectId"]
         data = [
             {
@@ -482,10 +511,10 @@ class AqaraApi:
         )
 
     async def open_device_connect(self, did: str) -> Any:
-        return await self._open_request("write.device.openConnect", {"did": did}, authenticated=True)
+        return await self._open_request("write.device.openConnect", {"did": did}, authenticated=True, retry_on_auth=False)
 
     async def close_device_connect(self, did: str) -> Any:
-        return await self._open_request("write.device.closeConnect", {"did": did}, authenticated=True)
+        return await self._open_request("write.device.closeConnect", {"did": did}, authenticated=True, retry_on_auth=False)
 
     async def query_device_support_gateway(self, model: str) -> Any:
         return await self._open_request("query.device.supportGateway", {"model": model}, authenticated=True)
@@ -513,7 +542,7 @@ class AqaraApi:
         return await self._open_request("spec.query.trait", {"traits": list(traits)}, authenticated=True)
 
     async def write_traits(self, traits: Iterable[dict[str, Any]]) -> Any:
-        return await self._open_request("spec.write.trait", {"traits": list(traits)}, authenticated=True)
+        return await self._open_request("spec.write.trait", {"traits": list(traits)}, authenticated=True, retry_on_auth=False)
 
     @staticmethod
     def _flatten_result_items(data: Any) -> list[dict]:
@@ -685,13 +714,13 @@ class AqaraApi:
         traits = [u200_trait_request(did, spec) for spec in U200_STATE_TRAITS]
         data = await self.query_traits(traits)
         if str(data.get("code")) != "0":
-            raise RuntimeError(f"Failed to query U200 traits: {data}")
+            raise RuntimeError("Failed to query U200 traits")
 
         items = self._flatten_result_items(data)
         if not items:
             config = await self.query_matter_device_config([did])
             if str(config.get("code")) != "0":
-                raise RuntimeError(f"Failed to query U200 config: {config}")
+                raise RuntimeError("Failed to query U200 config")
             items = self._iter_matter_config_traits(config)
 
         return self._map_u200_trait_items(did, items)
@@ -716,9 +745,9 @@ class AqaraApi:
             fallback = await self.write_traits([u200_trait_request(did, remote_unlock_trait, True)])
             if self._trait_write_success(fallback):
                 return fallback
-            raise RuntimeError(f"Failed to unlock U200: {fallback}")
+            raise RuntimeError("Failed to unlock U200")
 
-        raise RuntimeError(f"Failed to lock U200: {response}")
+        raise RuntimeError("Failed to lock U200")
 
     async def _history_states(self, did: str, specs: Iterable[Dict[str, Any]]) -> Dict[str, float]:
         spec_list = list(specs)
@@ -828,7 +857,7 @@ class AqaraApi:
         payload = {"data": [{"options": options, "subjectId": did}]}
         data = await self.res_query(payload)
         if str(data.get("code")) != "0":
-            raise RuntimeError(f"Failed to query presence status: {data}")
+            raise RuntimeError("Failed to query presence status")
         _LOGGER.debug(
             "Aqara presence status fetched: did=%s requested=%s returned=%s",
             did,
@@ -946,7 +975,7 @@ class AqaraApi:
         payload = {"data": [{"options": FP2_RESOURCE_IDS, "subjectId": did}]}
         data = await self.res_query_resource(payload)
         if str(data.get("code")) != "0":
-            raise RuntimeError(f"Failed to query FP2 settings: {data}")
+            raise RuntimeError("Failed to query FP2 settings")
         _LOGGER.debug(
             "Aqara FP2 settings fetched: did=%s resources=%s returned=%s",
             did,
