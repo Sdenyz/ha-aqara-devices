@@ -167,19 +167,6 @@ class ExtendedDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(integration.child_polling_required_dids(set(), specs, known_unique_ids=set()),
                          {spec["did"] for spec in specs})
 
-    async def test_partial_poll_preserves_unknown_and_records_cloud_read(self):
-        child = {"did": "fixture-leak", "model": "lumi.sensor_wleak.aq1", "parentDid": "fixture-hub"}
-        specs = integration.build_child_entity_specs([child], {})
-        api = SimpleNamespace(get_resource_values=AsyncMock(return_value={"3.1.85": "garbage", "8.0.2008": "3045"}))
-        resources = ["3.1.85", "8.0.2008"]
-        state = await integration._fetch_child_state(api, child["did"], resources, specs)
-        self.assertNotIn("3.1.85", state)
-        self.assertEqual(state["8.0.2008"], 3045)
-        self.assertTrue(state["last_successful_cloud_read"].endswith("+00:00"))
-        api.get_resource_values.return_value = {"3.1.85": None}
-        with self.assertRaisesRegex(RuntimeError, "no valid monitored values"):
-            await integration._fetch_child_state(api, child["did"], resources, specs)
-
     async def test_monitoring_survives_missing_child_topology(self):
         hub = {"did": "fixture-hub", "model": integration.M1S_CN_MODEL}
         leak = {"did": "fixture-leak", "model": "lumi.sensor_wleak.aq1"}

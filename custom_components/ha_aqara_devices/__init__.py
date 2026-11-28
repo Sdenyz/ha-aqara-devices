@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial
 import logging
 from typing import Any, Awaitable, Callable
@@ -24,7 +24,6 @@ from .child_devices import (
     child_polling_required_dids,
     child_resource_spec_maps,
     child_specs_by_did,
-    validate_monitoring_values,
 )
 from .const import (
     A100_PRO_MODELS,
@@ -310,16 +309,6 @@ def _setup_u200_coordinators(
     return coordinators
 
 
-async def _fetch_child_state(api, did: str, resource_ids: list[str], specs: list[dict[str, Any]]) -> dict:
-    values = await api.get_resource_values(did, resource_ids)
-    if not resource_ids or not any(spec.get("poll_when_connected") for spec in specs):
-        return values
-    validated = validate_monitoring_values(values, specs)
-    if not validated:
-        raise UpdateFailed("Aqara device returned no valid monitored values")
-    return {**validated, "last_successful_cloud_read": datetime.now(UTC).isoformat()}
-
-
 def _setup_child_coordinators(
     hass: HomeAssistant,
     api,
@@ -327,19 +316,26 @@ def _setup_child_coordinators(
     enabled_unique_ids: set[str],
     known_unique_ids: set[str],
 ) -> tuple[dict[str, DataUpdateCoordinator], dict[str, list[str]]]:
+    from .monitored import MonitoredCoordinator
+
     coordinators: dict[str, DataUpdateCoordinator] = {}
     resource_ids_by_did: dict[str, list[str]] = {}
     for did, specs in child_specs_by_did(child_entity_specs).items():
         resource_ids = child_enabled_resource_ids(enabled_unique_ids, specs, known_unique_ids=known_unique_ids)
         resource_ids_by_did[did] = resource_ids
-        coordinators[did] = _create_resilient_coordinator(
-            hass,
-            did,
-            "child-state",
-            partial(_fetch_child_state, api, did, resource_ids, specs),
-            BRIDGE_SANITY_INTERVAL_SECONDS,
-            1 if any(spec.get("poll_when_connected") for spec in specs) else BRIDGE_UNAVAILABLE_AFTER_FAILURES,
-        )
+        if any(spec.get("poll_when_connected") for spec in specs):
+            coordinators[did] = MonitoredCoordinator(
+                hass, _LOGGER, f"{DOMAIN}-child-state-{did}", api, did, resource_ids, specs
+            )
+        else:
+            coordinators[did] = _create_resilient_coordinator(
+                hass,
+                did,
+                "child-state",
+                partial(api.get_resource_values, did, resource_ids),
+                BRIDGE_SANITY_INTERVAL_SECONDS,
+                BRIDGE_UNAVAILABLE_AFTER_FAILURES,
+            )
     return coordinators, resource_ids_by_did
 
 
@@ -933,7 +929,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         active_subscriptions,
     )
 
+    from .monitored import poll_monitored_devices
+
     entry_data["bridge_manager"] = bridge_manager
+    monitored = [c for c in child_coordinators.values() if getattr(c, "independent_polling", False)]
+    if monitored:
+        entry_data["warmup_tasks"].append(
+            hass.async_create_background_task(
+                poll_monitored_devices(monitored), f"{DOMAIN} independent state polling"
+            )
+        )
     entry_data["bridge_task"] = hass.async_create_background_task(
         _async_start_bridge_with_retry(entry, bridge_manager),
         f"{DOMAIN} bridge startup",

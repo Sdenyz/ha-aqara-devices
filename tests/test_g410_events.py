@@ -43,6 +43,8 @@ class _CoordinatorEntity(_Entity):
     def __init__(self, coordinator):
         self.coordinator = coordinator
 
+    available = True
+
     async def async_added_to_hass(self):
         return None
 
@@ -58,6 +60,26 @@ def _module(name: str, **attributes):
     for key, value in attributes.items():
         setattr(module, key, value)
     return module
+
+
+class _Coordinator:
+    name = "g410-state"
+    update_interval = None
+
+    def __init__(self, *args, name=None):
+        self.name = name or self.name
+        self.last_update_success = True
+        self.data = {}
+        self.updates = []
+        self.refresh_requests = 0
+
+    def async_set_updated_data(self, data):
+        self.data = data
+        self.updates.append(data)
+
+    async def async_request_refresh(self):
+        self.refresh_requests += 1
+
 
 
 def _import_test_modules():
@@ -92,7 +114,7 @@ def _import_test_modules():
          CoverEntity=_Entity, CoverEntityFeature=int)
     stub("homeassistant.components.light", LightEntity=_Entity, ColorMode=_EnumLike,
          ATTR_BRIGHTNESS="brightness", ATTR_RGB_COLOR="rgb_color")
-    stub("homeassistant.exceptions", HomeAssistantError=RuntimeError)
+    stub("homeassistant.exceptions", HomeAssistantError=RuntimeError, ConfigEntryAuthFailed=RuntimeError)
     stub("homeassistant.config_entries", ConfigEntry=object)
     stub(
         "homeassistant.const",
@@ -112,7 +134,8 @@ def _import_test_modules():
     stub(
         "homeassistant.helpers.update_coordinator",
         CoordinatorEntity=_CoordinatorEntity,
-        DataUpdateCoordinator=object,
+        DataUpdateCoordinator=_Coordinator,
+        UpdateFailed=RuntimeError,
     )
 
     class AqaraAuthError(RuntimeError):
@@ -143,6 +166,7 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.cover"),
             importlib.import_module(f"{PACKAGE}.child_devices"),
             importlib.import_module(f"{PACKAGE}.light"),
+            importlib.import_module(f"{PACKAGE}.monitored"),
         )
     return modules
 
@@ -160,24 +184,10 @@ def _import_test_modules():
     cover_module,
     child_devices_module,
     light_module,
+    monitored_module,
 ) = _import_test_modules()
 
 
-class _Coordinator:
-    name = "g410-state"
-    update_interval = None
-
-    def __init__(self):
-        self.data = {}
-        self.updates = []
-        self.refresh_requests = 0
-
-    def async_set_updated_data(self, data):
-        self.data = data
-        self.updates.append(data)
-
-    async def async_request_refresh(self):
-        self.refresh_requests += 1
 
 
 class _Hass:
@@ -1018,12 +1028,12 @@ class ExtendedPushTests(unittest.IsolatedAsyncioTestCase):
         await manager._dispatch_sse_event("batch", ["{"])
 
     def test_leak_ignores_malformed_stale_and_snapshot_updates(self):
-        coordinator = _Coordinator()
         manager = _manager(_Coordinator())
         did = "fixture-leak"
         resource_id = "3.1.85"
         child = {"did": did, "parentDid": "fixture-hub", "model": "lumi.sensor_wleak.aq1"}
         specs = child_devices_module.build_child_entity_specs([child], {})
+        coordinator = monitored_module.MonitoredCoordinator(None, None, "leak", None, did, [resource_id], specs)
         manager._child_devices = {did: child}
         manager._child_coordinators = {did: coordinator}
         manager._child_resource_specs = {did: {spec["resource_id"]: spec for spec in specs}}
@@ -1127,3 +1137,82 @@ class ExtendedRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(leak.is_on)
         coordinator.data = {"3.1.85": "0"}
         self.assertFalse(leak.is_on)
+
+
+class LeakReconciliationTests(unittest.IsolatedAsyncioTestCase):
+    def setup_leak(self, api=None):
+        did = "fixture-leak"
+        child = {"did": did, "parentDid": "fixture-hub", "model": "lumi.sensor_wleak.aq1"}
+        specs = child_devices_module.build_child_entity_specs([child], {})
+        coordinator = monitored_module.MonitoredCoordinator(
+            None, None, "leak", api, did, ["3.1.85", "8.0.2008"], specs
+        )
+        manager = _manager(_Coordinator())
+        manager._child_devices = {did: child}
+        manager._child_coordinators = {did: coordinator}
+        manager._child_resource_specs = {did: {spec["resource_id"]: spec for spec in specs}}
+        manager._child_state = {}
+        return coordinator, manager
+
+    def test_wet_then_dry_are_published_separately_even_if_times_match(self):
+        coordinator, manager = self.setup_leak()
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": value, "time": 100}
+            for value in (1, 0)
+        ])
+        self.assertEqual([data["3.1.85"] for data in coordinator.updates], [1, 0])
+
+    async def test_poll_does_not_replace_newer_push_but_updates_other_resources(self):
+        reading = asyncio.Event()
+        complete = asyncio.Event()
+
+        async def read(*_args):
+            reading.set()
+            await complete.wait()
+            return {"3.1.85": 0, "8.0.2008": "3045"}
+
+        coordinator, manager = self.setup_leak(SimpleNamespace(get_resource_values=read))
+        pending = asyncio.create_task(coordinator._async_update_data())
+        await reading.wait()
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1, "time": 100}
+        ])
+        complete.set()
+        state = await pending
+        self.assertEqual(state["3.1.85"], 1)
+        self.assertEqual(state["8.0.2008"], 3045)
+        diagnostics = coordinator.diagnostics()
+        self.assertTrue(diagnostics["last_cloud_read_ok"])
+        self.assertEqual(diagnostics["physical_device_freshness"], "unknown")
+        self.assertIsNotNone(diagnostics["last_valid_push_received"])
+
+    async def test_missing_leak_value_preserves_wet_and_failure_is_separate(self):
+        api = SimpleNamespace(get_resource_values=AsyncMock(return_value={"3.1.85": "invalid", "8.0.2008": 3045}))
+        coordinator, _manager_instance = self.setup_leak(api)
+        self.assertNotIn("3.1.85", await coordinator._async_update_data())
+        coordinator.data = {"3.1.85": 1}
+        state = await coordinator._async_update_data()
+        self.assertEqual(state["3.1.85"], 1)
+        api.get_resource_values.return_value = {"3.1.85": "invalid"}
+        with self.assertRaises(RuntimeError):
+            await coordinator._async_update_data()
+        self.assertFalse(coordinator.diagnostics()["last_cloud_read_ok"])
+        self.assertEqual(coordinator.data["3.1.85"], 1)
+
+    async def test_independent_scheduler_polls_despite_push_during_wait(self):
+        coordinator, manager = self.setup_leak()
+        coordinator.async_refresh = AsyncMock()
+
+        async def tick(_seconds):
+            if coordinator.async_refresh.await_count == 1:
+                manager._apply_events("batch", [
+                    {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}
+                ])
+                return
+            raise asyncio.CancelledError
+
+        with patch.object(monitored_module.asyncio, "sleep", side_effect=tick):
+            with self.assertRaises(asyncio.CancelledError):
+                await monitored_module.poll_monitored_devices([coordinator])
+        self.assertEqual(coordinator.async_refresh.await_count, 2)
+        self.assertIsNone(coordinator.update_interval)

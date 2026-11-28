@@ -512,6 +512,13 @@ class AqaraGenericChildBinarySensor(CoordinatorEntity, BinarySensorEntity):
         }
 
     @property
+    def available(self) -> bool:
+        # A failed cloud read is not evidence that a reported leak is gone.
+        return super().available or (
+            self._spec.get("translation_key") == "water_leak" and self.is_on is True
+        )
+
+    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         attributes = dict(self._attr_extra_state_attributes)
         if self._spec.get("poll_when_connected"):

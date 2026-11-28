@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import logging
@@ -12,7 +12,7 @@ from typing import Any
 from aiohttp import ClientSession, ClientTimeout
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .child_devices import parse_monitoring_value
+from .child_devices import LEAK_MODEL, LEAK_STATUS, parse_monitoring_value
 from .const import BRIDGE_SANITY_INTERVAL_SECONDS
 
 from .api import AqaraApi, AqaraAuthError
@@ -131,6 +131,8 @@ class AqaraBridgePushManager:
         self._subscribed = False
         self._started = False
         self._sse_connected: bool | None = None
+        self._last_bridge_health_ok: str | None = None
+        self._last_stream_event: str | None = None
         self._event_id = 0
         self._seen_event_ids: dict[tuple[str, str], dict[int, None]] = {}
         self._monitoring_event_times: dict[tuple[str, str], int] = {}
@@ -189,6 +191,8 @@ class AqaraBridgePushManager:
 
         interval = timedelta(seconds=BRIDGE_SANITY_INTERVAL_SECONDS)
         for coordinator in self._all_coordinators():
+            if getattr(coordinator, "independent_polling", False):
+                continue
             was_disabled = coordinator.update_interval is None
             coordinator.update_interval = None if connected else interval
             if not connected and was_disabled:
@@ -196,7 +200,7 @@ class AqaraBridgePushManager:
         for coordinator in self._a100_pro_coordinators.values():
             coordinator.update_interval = interval
         for did, coordinator in self._child_coordinators.items():
-            if did in self._child_polling_dids:
+            if did in self._child_polling_dids and not getattr(coordinator, "independent_polling", False):
                 coordinator.update_interval = interval
         self._sse_connected = connected
         _LOGGER.info(
@@ -249,6 +253,7 @@ class AqaraBridgePushManager:
         task = self._listen_task
         self._listen_task = None
         self._started = False
+        self._sse_connected = False
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -269,6 +274,7 @@ class AqaraBridgePushManager:
                 raise AqaraBridgeNotReady(
                     "Aqara bridge RocketMQ consumer is not ready"
                 )
+            self._last_bridge_health_ok = datetime.now(UTC).isoformat()
             _LOGGER.info("Aqara bridge health OK")
 
     async def _subscribe_all_resources(self) -> None:
@@ -407,7 +413,16 @@ class AqaraBridgePushManager:
         if not isinstance(events, list):
             return
 
+        self._last_stream_event = datetime.now(UTC).isoformat()
         self._apply_events(payload_type, events)
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "sse_connected": self._sse_connected,
+            "subscription_count": len(self._subscriptions),
+            "last_bridge_health_success": self._last_bridge_health_ok,
+            "last_stream_event_received": self._last_stream_event,
+        }
 
     def _apply_events(self, payload_type: str, events: list[Any]) -> None:
         pending_updates: dict[tuple[str, ...], tuple[DataUpdateCoordinator, dict[str, Any]]] = {}
@@ -433,6 +448,8 @@ class AqaraBridgePushManager:
         if did in self._cameras and resource_id == GESTURE_RESOURCE_ID:
             return True
         if did in self._a100_pro_locks and resource_id == A100_PRO_DOOR_EVENT["api"]:
+            return True
+        if resource_id == LEAK_STATUS and self._child_devices.get(did, {}).get("model") == LEAK_MODEL:
             return True
         if did in self._cameras:
             spec = G3_RESOURCE_SPEC_MAP.get(resource_id)
@@ -613,15 +630,9 @@ class AqaraBridgePushManager:
                 # Bridge snapshots replay cached events. Polling supplies initial state.
                 if payload_type == "snapshot":
                     return
-                timestamp = parse_monitoring_value(payload.get("time"), (1, None))
-                bounds = spec.get("value_bounds")
-                if timestamp is not None and (
-                    bounds is None or parse_monitoring_value(payload.get("value"), bounds) is not None
-                ):
-                    key = (did, resource_id)
-                    if timestamp < self._monitoring_event_times.get(key, 0):
-                        return
-                    self._monitoring_event_times[key] = timestamp
+                coordinator = self._child_coordinators.get(did)
+                if coordinator is None or not coordinator.record_push(resource_id, payload.get("value"), payload.get("time")):
+                    return
             self._handle_shared_device_message(
                 payload_type,
                 did,
@@ -845,7 +856,9 @@ class AqaraBridgePushManager:
                 state[event_time_key] = event_payload["time"]
             else:
                 state.pop(event_time_key, None)
-        elif key in state and state[key] == new_value:
+        elif key in state and state[key] == new_value and (
+            not spec.get("poll_when_connected") or coordinator.last_update_success
+        ):
             return
         else:
             state[key] = new_value

@@ -74,10 +74,14 @@ SMOKE_SENSOR_RESOURCE_SPEC_OVERRIDES = {
 }
 
 
+LEAK_MODEL = "lumi.sensor_wleak.aq1"
+LEAK_STATUS = "3.1.85"
+
+
 # Confirmed reads for these models do not depend on the dynamic catalog's access flags.
 MONITORING_RESOURCES = {
-    "lumi.sensor_wleak.aq1": {
-        "3.1.85": ("water_leak", "binary_sensor", "moisture", True, 0, 1, None, None),
+    LEAK_MODEL: {
+        LEAK_STATUS: ("water_leak", "binary_sensor", "moisture", True, 0, 1, None, None),
         "8.0.2007": ("zigbee_link_quality", "sensor", None, True, 0, 255, None, None),
         "8.0.2008": ("battery_voltage", "sensor", "voltage", True, 1, None, "V", 0.001),
         "8.0.9001": ("low_battery_alarm", "binary_sensor", "battery", True, 0, 1, None, None),
