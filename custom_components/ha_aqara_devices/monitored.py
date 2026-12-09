@@ -1,10 +1,9 @@
-"""Independent cloud reconciliation for push-monitored devices."""
+"""Per-device reconciliation for timestamped Aqara observations."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
-import time
+import hashlib
 from datetime import UTC, datetime
 from inspect import signature
 from typing import Any
@@ -13,8 +12,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import AqaraAuthError
-from .child_devices import LEAK_MODEL, LEAK_STATUS, parse_monitoring_value, validate_monitoring_values
-from .const import BRIDGE_SANITY_INTERVAL_SECONDS
+from .child_devices import LEAK_MODEL, LEAK_STATUS, parse_monitoring_value
+from .observations import ObservationSource, ResourceObservation
 
 
 class MonitoredCoordinator(DataUpdateCoordinator):
@@ -29,76 +28,176 @@ class MonitoredCoordinator(DataUpdateCoordinator):
             kwargs["config_entry"] = entry
         super().__init__(hass, logger, **kwargs)
         self._api = api
-        self._did = did
+        self.subject_id = did
         self.resource_ids = resource_ids
         self._specs = {spec["resource_id"]: spec for spec in specs}
         self.model = specs[0]["model"]
         self.leak_journal = leak_journal if self.model == LEAK_MODEL else None
+        self.poller = None
         self._poll_lock = asyncio.Lock()
         self._push_revisions: dict[str, object] = {}
-        self._push_times: dict[str, int] = {}
+        self._observations: dict[str, ResourceObservation] = {}
+        self._seen_push_reports: dict[tuple[str, int | None, bytes], None] = {}
+        self._watermarks: dict[str, int] = {}
         self.last_push_received: str | None = None
         self.last_cloud_attempt: str | None = None
         self.last_cloud_failure: str | None = None
         self.last_cloud_success: str | None = None
         self.last_cloud_read_ok: bool | None = None
+        self.last_poll_coverage: tuple[int, int] | None = None
 
-    def record_push(self, resource_id: str, value: Any, timestamp: Any) -> bool:
-        bounds = self._specs[resource_id].get("value_bounds")
-        if value is None or (bounds is not None and parse_monitoring_value(value, bounds) is None):
+    def latest_observation(self, resource_id: str) -> ResourceObservation | None:
+        return self._observations.get(resource_id)
+
+    def _ordered(self, observation: ResourceObservation) -> bool:
+        resource_id = observation.resource_id
+        timestamp = observation.timestamp_ms
+        watermark = self._watermarks.get(resource_id)
+        if watermark is None:
+            return True
+        if timestamp is None:
+            # A new untimed wet push can raise an alarm. It must not clear one.
+            return observation.source is ObservationSource.PUSH and resource_id == LEAK_STATUS and (
+                parse_monitoring_value(observation.value, (0, 1)) == 1
+            )
+        if timestamp < watermark:
             return False
-        timestamp = parse_monitoring_value(timestamp, (1, time.time_ns() // 1_000_000 + 5_000))
-        if timestamp is not None and timestamp < self._push_times.get(resource_id, 0):
-            return False
-        if resource_id == LEAK_STATUS and self.leak_journal is not None:
-            moisture = parse_monitoring_value(value, (0, 1))
-            if moisture is None or not self.leak_journal.observe(self._did, moisture, timestamp):
+        previous = self._observations[resource_id]
+        return not (
+            timestamp == watermark and observation.source is ObservationSource.POLL
+            and (previous.source is ObservationSource.PUSH or str(previous.value) != str(observation.value))
+        )
+
+    def _remember(self, observation: ResourceObservation) -> None:
+        self._observations[observation.resource_id] = observation
+        if (timestamp := observation.timestamp_ms) is not None:
+            self._watermarks[observation.resource_id] = timestamp
+
+    def _decode(self, observation: ResourceObservation) -> Any:
+        if not observation.available or not observation.valid or observation.subject_id != self.subject_id:
+            return None
+        spec = self._specs.get(observation.resource_id)
+        if spec is None:
+            return None
+        bounds = spec.get("value_bounds")
+        return parse_monitoring_value(observation.value, bounds) if bounds is not None else observation.value
+
+    def record_push(self, resource_id: str, value: Any, timestamp: Any, message_id: Any = None) -> bool:
+        observation = ResourceObservation(
+            self.subject_id, resource_id, value, timestamp, datetime.now(UTC), ObservationSource.PUSH,
+        )
+        identity = None
+        if isinstance(message_id, str) and 0 < len(message_id) <= 256:
+            identity = (resource_id, observation.timestamp_ms, hashlib.sha256(message_id.encode()).digest()[:16])
+            if identity in self._seen_push_reports:
                 return False
-        if timestamp is not None:
-            self._push_times[resource_id] = timestamp
+        decoded = self._decode(observation)
+        if decoded is None or not self._ordered(observation):
+            return False
+        if resource_id == LEAK_STATUS and self.leak_journal is not None and not self.leak_journal.observe(
+            self.subject_id, decoded, observation.timestamp_ms,
+        ):
+            return False
+        if identity is not None:
+            self._seen_push_reports[identity] = None
+            if len(self._seen_push_reports) > 256:
+                self._seen_push_reports.pop(next(iter(self._seen_push_reports)))
+        self._remember(observation)
         self._push_revisions[resource_id] = object()
-        self.last_push_received = datetime.now(UTC).isoformat()
+        self.last_push_received = observation.received_at.isoformat()
         return True
 
+    def begin_poll(self) -> dict[str, object]:
+        self.last_cloud_attempt = datetime.now(UTC).isoformat()
+        return self._push_revisions.copy()
+
+    def _merge_poll(
+        self, requested: tuple[str, ...], observations: dict[str, ResourceObservation],
+        before: dict[str, object],
+    ) -> dict[str, Any]:
+        values = self.data.copy() if self.data is not None else {}
+        usable = 0
+        for resource_id in requested:
+            observation = observations.get(resource_id)
+            if observation is None or observation.resource_id != resource_id:
+                continue
+            decoded = self._decode(observation)
+            if decoded is None:
+                continue
+            usable += 1
+            if not self._ordered(observation):
+                continue
+            if self._push_revisions.get(resource_id) is not before.get(resource_id):
+                push_time = self._observations[resource_id].timestamp_ms
+                if push_time is None or (observation.timestamp_ms or 0) <= push_time:
+                    continue
+            if self.leak_journal is not None and resource_id == LEAK_STATUS:
+                if decoded == 0 and self.leak_journal.unresolved(self.subject_id):
+                    continue
+                if decoded == 1 and not self.leak_journal.observe(
+                    self.subject_id, 1, observation.timestamp_ms,
+                ):
+                    continue
+            values[self._specs[resource_id].get("state_key", resource_id)] = decoded
+            self._remember(observation)
+
+        self.last_poll_coverage = (usable, len(requested))
+        if not usable:
+            raise UpdateFailed("Aqara omitted the device or returned no valid resource values")
+        self.last_cloud_read_ok = True
+        self.last_cloud_success = datetime.now(UTC).isoformat()
+        return {**values, "last_successful_cloud_read": self.last_cloud_success}
+
+    def _failed_poll(self) -> None:
+        self.last_cloud_read_ok = False
+        self.last_cloud_failure = datetime.now(UTC).isoformat()
+
+    def apply_poll(
+        self, requested: tuple[str, ...], observations: dict[str, ResourceObservation],
+        before: dict[str, object],
+    ) -> None:
+        try:
+            values = self._merge_poll(requested, observations, before)
+        except UpdateFailed as err:
+            self._failed_poll()
+            self.async_set_update_error(err)
+        else:
+            self.async_set_updated_data(values)
+
+    async def async_request_refresh(self) -> None:
+        if self.poller is not None:
+            self.poller.request_refresh(self.subject_id)
+        else:
+            await super().async_request_refresh()
+
+    async def async_refresh(self) -> None:
+        if self.poller is not None:
+            self.poller.request_refresh(self.subject_id)
+        else:
+            await super().async_refresh()
+
     async def _async_update_data(self) -> dict[str, Any]:
+        """Retain individual refresh for coordinators without a group scheduler."""
         async with self._poll_lock:
             requested = tuple(self.resource_ids)
             if not requested:
                 return self.data or {}
-            before = self._push_revisions.copy()
-            self.last_cloud_attempt = datetime.now(UTC).isoformat()
+            before = self.begin_poll()
             try:
                 async with asyncio.timeout(15):
-                    raw = await self._api.get_resource_values(self._did, requested)
-                values = validate_monitoring_values(raw, [self._specs[key] for key in requested])
-                if not values:
-                    raise UpdateFailed("Aqara device returned no valid monitored values")
+                    raw = await self._api.get_resource_values(self.subject_id, requested)
+                received = datetime.now(UTC)
+                observations = {
+                    key: ResourceObservation(self.subject_id, key, value, None, received, ObservationSource.POLL)
+                    for key, value in raw.items()
+                }
+                return self._merge_poll(requested, observations, before)
             except AqaraAuthError as err:
-                self.last_cloud_read_ok = False
-                self.last_cloud_failure = datetime.now(UTC).isoformat()
+                self._failed_poll()
                 raise ConfigEntryAuthFailed(str(err)) from err
             except Exception as err:
-                self.last_cloud_read_ok = False
-                self.last_cloud_failure = datetime.now(UTC).isoformat()
+                self._failed_poll()
                 raise UpdateFailed(f"Aqara monitored read failed ({type(err).__name__})") from None
-            self.last_cloud_read_ok = True
-            self.last_cloud_success = datetime.now(UTC).isoformat()
-
-            # The API supplies values without comparable observation times. Preserve
-            # accepted push values received while this request was outstanding.
-            current = self.data or {}
-            for key in requested:
-                if self._push_revisions.get(key) is not before.get(key) and key in current:
-                    values[key] = current[key]
-            if self.leak_journal is not None:
-                moisture = values.get(LEAK_STATUS)
-                if moisture == 1:
-                    self.leak_journal.observe(self._did, moisture)
-                elif moisture == 0 and self.leak_journal.unresolved(self._did):
-                    values.pop(LEAK_STATUS)
-            if self.model == LEAK_MODEL and current.get(LEAK_STATUS) == 1:
-                values.setdefault(LEAK_STATUS, 1)
-            return {**values, "last_successful_cloud_read": self.last_cloud_success}
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -107,22 +206,7 @@ class MonitoredCoordinator(DataUpdateCoordinator):
             "last_cloud_success": self.last_cloud_success,
             "last_cloud_failure": self.last_cloud_failure,
             "last_cloud_read_ok": self.last_cloud_read_ok,
+            "last_poll_coverage": self.last_poll_coverage,
             "last_valid_push_received": self.last_push_received,
             "physical_device_freshness": "unknown",
         }
-
-
-async def poll_monitored_devices(coordinators) -> None:
-    """Poll independently of SSE, with at most three devices in flight."""
-    limit = asyncio.Semaphore(3)
-
-    async def refresh(coordinator):
-        async with limit:
-            try:
-                await coordinator.async_refresh()
-            except Exception as err:
-                logging.getLogger(__name__).warning("Aqara poll failed (%s)", type(err).__name__)
-
-    while True:
-        await asyncio.gather(*(refresh(coordinator) for coordinator in coordinators))
-        await asyncio.sleep(BRIDGE_SANITY_INTERVAL_SECONDS)

@@ -24,20 +24,21 @@ class LeakJournal:
         now = time.time_ns() // 1_000_000
         # Use a bounded window for live dry events. Wet without trusted time
         # still raises an alarm, with receive time as the conservative floor.
-        ordered = timestamp is not None and now - 60_000 <= timestamp <= now + 5_000
+        trusted = timestamp is not None and 0 < timestamp <= now + 5_000
+        ordered = trusted and timestamp >= now - 60_000
         prior = self._records.get(did, {})
         watermark = prior.get("watermark", 0)
         if value == 0 and (not ordered or timestamp <= watermark):
             return not self.unresolved(did)
-        if value == 1 and ordered and timestamp <= watermark:
+        if value == 1 and trusted and timestamp <= watermark:
             return self.unresolved(did)
         if value == 0 and not self.unresolved(did):
             return True
-        if value == 1 and self.unresolved(did) and not ordered:
+        if value == 1 and self.unresolved(did) and not trusted:
             return True
         self._records[did] = {
             "wet": value == 1,
-            "watermark": max(watermark, timestamp if ordered else now),
+            "watermark": max(watermark, timestamp if trusted else now),
         }
         self._dirty = True
         self._store.async_delay_save(self._snapshot, 1)

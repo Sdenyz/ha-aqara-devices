@@ -4,12 +4,14 @@ import logging
 from inspect import signature
 from pathlib import Path
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 import tempfile
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant import loader
 from homeassistant.bootstrap import async_from_config_dict
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -18,6 +20,7 @@ from homeassistant.helpers import device_registry, entity_registry
 
 from custom_components import ha_aqara_devices as integration
 from custom_components.ha_aqara_devices import api as api_module
+from custom_components.ha_aqara_devices.observations import ObservationSource, ResourceObservation
 
 
 def device(did, model, parent=None):
@@ -48,6 +51,20 @@ class Bridge:
         )
 
 
+async def grouped_fixture(requested):
+    received = datetime.now(UTC)
+    return {
+        did: {
+            rid: ResourceObservation(
+                did, rid, 4 if rid == "13.88.85" else 0,
+                int(received.timestamp() * 1000), received, ObservationSource.POLL,
+            )
+            for rid in resources
+        }
+        for did, resources in requested.items()
+    }
+
+
 async def until(condition):
     async with asyncio.timeout(20):
         while not condition():
@@ -69,6 +86,7 @@ async def main():
             get_devices=AsyncMock(return_value=DEVICES),
             query_device_sub_info=AsyncMock(return_value={"code": 0, "result": DEVICES[1:-2]}),
             get_resource_values=AsyncMock(side_effect=lambda _did, resources: {key: 0 for key in resources}),
+            get_resource_observations=AsyncMock(side_effect=grouped_fixture),
             get_device_states=AsyncMock(return_value={"door_event": 1, "lock_status": 1}),
             subscribe_resources=AsyncMock(return_value={"code": 0}),
             unsubscribe_resources=AsyncMock(return_value={"code": 0}),
@@ -104,11 +122,26 @@ async def main():
             lock_ids = {row.unique_id for row in entity_registry.async_entries_for_device(entries, lock.id)}
             assert "fixture-lock_door_event" in lock_ids
             assert entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play") is None
+            assert hass.services.has_service(integration.DOMAIN, "play_notification")
+            assert hass.services.has_service(integration.DOMAIN, "discover_scenes")
+            assert not hass.services.has_service(integration.DOMAIN, "unlock")
+            try:
+                await hass.services.async_call(integration.DOMAIN, "play_notification", {
+                    "device_id": hub.id, "ringtone": "22", "volume": 10,
+                }, blocking=True, return_response=True)
+            except HomeAssistantError as err:
+                assert "disabled for commissioning" in str(err), str(err)
+            else:
+                raise AssertionError("Notification write was allowed without a grant")
             runtime = hass.data[integration.DOMAIN][entry.entry_id]
             await until(lambda: runtime["bridge_manager"].diagnostics()["sse_connected"])
+            await until(lambda: len(records.get_resource_observations.await_args_list) >= 6)
+            assert any(len(call.args[0]) == 2 for call in records.get_resource_observations.await_args_list)
+            assert any("fixture-lock" in call.args[0] for call in records.get_resource_observations.await_args_list)
+            records.get_device_states.assert_not_awaited()
             runtime["bridge_manager"]._apply_events("batch", [
                 {"subjectId": "fixture-leak-0", "resourceId": "3.1.85",
-                 "value": 1, "time": time.time_ns() // 1_000_000},
+                 "value": 1, "time": time.time_ns() // 1_000_000, "msgId": "fixture-bridge-message"},
             ])
             await until(lambda: hass.states.is_state(alert_id, "on"))
 
@@ -138,6 +171,8 @@ async def main():
                 assert await restarted.config_entries.async_setup(entry.entry_id)
             await until(lambda: restarted.states.is_state(alert_id, "on"))
             assert not restarted.states.is_state(leak_id, "on")
+            restarted_runtime = restarted.data[integration.DOMAIN][entry.entry_id]
+            assert restarted_runtime["usage"].summary()["today"]["bridge_unique_messages"] == 1
             await restarted.async_stop(force=True)
             records.res_write.assert_not_awaited()
         print(f"Home Assistant {__version__}: offline setup, 12 devices, commissioning, reload, unload and restart passed")

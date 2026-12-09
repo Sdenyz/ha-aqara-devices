@@ -254,6 +254,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
     if data.get("api") is not None:
         entities.append(AqaraEngineeringStatus(entry.entry_id, data))
+    if (usage := data.get("usage")) is not None:
+        entities.append(AqaraApiUsageSensor(entry.entry_id, usage))
     async_add_entities(entities)
 
 
@@ -526,7 +528,9 @@ class AqaraEngineeringStatus(SensorEntity):
         bridge = self._data.get("bridge_manager")
         transport = bridge.diagnostics() if bridge else {}
         monitored = [
-            item.diagnostics() for item in self._data.get("child_coordinators", {}).values()
+            item.diagnostics()
+            for key in ("child_coordinators", "a100_pro_coordinators")
+            for item in self._data.get(key, {}).values()
             if getattr(item, "independent_polling", False)
         ]
         outcomes = [item.command_outcome for item in self._data.get("actuators", {}).values()]
@@ -544,3 +548,22 @@ class AqaraEngineeringStatus(SensorEntity):
         checks = (attrs.get("sse_connected"), attrs.get("last_bridge_health_ok"), attrs.get("subscriptions_accepted"), api.last_request_ok)
         degraded = api.rate_limited or False in checks or any(item["last_cloud_read_ok"] is False for item in monitored)
         self._attr_native_value = "degraded" if degraded else "initializing" if None in checks else "ready"
+
+
+
+class AqaraApiUsageSensor(SensorEntity):
+    """Opt-in API and bridge counts, sampled by the HA sensor platform."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "local_api_requests"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, entry_id, usage):
+        self._attr_unique_id = f"{entry_id}_ha08_local_api_requests"
+        self._usage = usage
+
+    async def async_update(self) -> None:
+        summary = self._usage.summary()
+        self._attr_native_value = summary["today"]["http_attempted"]
+        self._attr_extra_state_attributes = summary

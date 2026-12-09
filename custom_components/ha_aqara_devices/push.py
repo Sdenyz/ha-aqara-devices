@@ -85,10 +85,13 @@ class AqaraBridgePushManager:
         child_resource_specs: dict[str, dict[str, dict[str, Any]]],
         child_polling_dids: set[str],
         subscriptions: list[dict[str, Any]],
+        *,
+        usage=None,
     ) -> None:
         self._hass = hass
         self._session = session
         self._api = api
+        self._usage = usage
         self._bridge_url = bridge_url.rstrip("/")
         self._bridge_token = bridge_token
         self._camera_coordinators = camera_coordinators
@@ -206,7 +209,8 @@ class AqaraBridgePushManager:
             if not connected and was_disabled:
                 self._hass.async_create_task(coordinator.async_request_refresh())
         for coordinator in self._a100_pro_coordinators.values():
-            coordinator.update_interval = interval
+            if not getattr(coordinator, "independent_polling", False):
+                coordinator.update_interval = interval
         for did, coordinator in self._child_coordinators.items():
             if did in self._child_polling_dids and not getattr(coordinator, "independent_polling", False):
                 coordinator.update_interval = interval
@@ -447,6 +451,8 @@ class AqaraBridgePushManager:
         }
 
     def _apply_events(self, payload_type: str, events: list[Any]) -> None:
+        if payload_type == "batch" and (usage := getattr(self, "_usage", None)) is not None:
+            usage.record_bridge_reports(events)
         pending_updates: dict[tuple[str, ...], tuple[DataUpdateCoordinator, dict[str, Any]]] = {}
         for raw_event in events:
             if isinstance(raw_event, dict):
@@ -602,6 +608,12 @@ class AqaraBridgePushManager:
                 and self._a100_pro_locks[did].get("model") == A100_PRO_MODEL
             ):
                 self._queue_a100_door_event(did, payload, pending_updates)
+            coordinator = self._a100_pro_coordinators.get(did)
+            if getattr(coordinator, "independent_polling", False) and (
+                payload_type == "snapshot"
+                or not coordinator.record_push(resource_id, payload.get("value"), payload.get("time"), payload.get("msgId"))
+            ):
+                return
             self._handle_shared_device_message(
                 payload_type,
                 did,
@@ -639,7 +651,7 @@ class AqaraBridgePushManager:
                 if payload_type == "snapshot":
                     return
                 coordinator = self._child_coordinators.get(did)
-                if coordinator is None or not coordinator.record_push(resource_id, payload.get("value"), payload.get("time")):
+                if coordinator is None or not coordinator.record_push(resource_id, payload.get("value"), payload.get("time"), payload.get("msgId")):
                     return
             self._handle_shared_device_message(
                 payload_type,
@@ -697,9 +709,8 @@ class AqaraBridgePushManager:
             return
         self._monitoring_event_times[key] = timestamp
         flush_key = ("device", did, coordinator.name)
-        state = self._base_state(
-            "batch", flush_key, self._a100_pro_state.get(did), coordinator, pending_updates
-        )
+        cached = None if getattr(coordinator, "independent_polling", False) else self._a100_pro_state.get(did)
+        state = self._base_state("batch", flush_key, cached, coordinator, pending_updates)
         event_type = A100_PRO_DOOR_EVENT["value_map"][str(value)]
         state[A100_PRO_LIVE_DOOR_EVENT_KEY] = (event_id, event_type)
         self._queue_state_update(flush_key, coordinator, state, pending_updates)
@@ -827,10 +838,11 @@ class AqaraBridgePushManager:
             return
 
         flush_key = ("device", did, coordinator.name)
+        monitored = getattr(coordinator, "independent_polling", False)
         state = self._base_state(
             payload_type,
             flush_key,
-            None if spec.get("poll_when_connected") else cache.get(did),
+            None if monitored else cache.get(did),
             coordinator,
             pending_updates,
         )
@@ -865,7 +877,7 @@ class AqaraBridgePushManager:
             else:
                 state.pop(event_time_key, None)
         elif key in state and state[key] == new_value and (
-            not spec.get("poll_when_connected") or coordinator.last_update_success
+            not monitored or coordinator.last_update_success
         ):
             return
         else:

@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import time
 from typing import Any
 
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .audio import (
+    ALARM_STATUS,
+    IDLE_VALIDITY_MS,
+    MIN_NOTIFICATION_TIMESTAMP_MS,
+    MUSIC_DURATION,
+    MUSIC_STATUS,
+    MUSIC_TONE,
+    MUSIC_VOLUME,
+    NOTIFICATION_CAPABILITY,
+    NOTIFICATION_RESOURCES,
+    custom_ringtones,
+    notification_tone,
+    notification_volume,
+)
 from .child_devices import parse_monitoring_value
 from .const import M1S_CN_MODEL
 from .device_info import build_child_device_info
@@ -81,6 +96,7 @@ SETTINGS = {
 COVER_COMMANDS = {"cover_open": 0, "cover_close": 1, "cover_stop": 2}
 CAPABILITIES = {
     M1S_CN_MODEL: {
+        NOTIFICATION_CAPABILITY: "Commission one-shot Music notifications",
         **{f"{name}_play": f"Start {name} playback" for name in SOUND_CHANNELS},
         **{key: f"Set {setting.label.lower()}" for key, setting in SETTINGS[M1S_CN_MODEL].items()},
     },
@@ -271,6 +287,88 @@ class AqaraActuator:
                     raise HomeAssistantError("Aqara playback settings were not confirmed by cloud readback")
 
             await self._write(capability, {SOUND_CHANNELS[name].status: 1})
+
+    async def _read_notification_resources(self):
+        try:
+            async with asyncio.timeout(10):
+                observations = await self._api.get_resource_observations({self.did: NOTIFICATION_RESOURCES})
+        except Exception:
+            raise HomeAssistantError("Aqara notification status or settings could not be read") from None
+        return observations.get(self.did, {})
+
+    def _require_notification_idle(self, observations, isolated_check: bool) -> None:
+        now = time.time_ns() // 1_000_000
+        for resource in (ALARM_STATUS, MUSIC_STATUS):
+            reported = observations.get(resource)
+            if reported is None or not reported.valid:
+                raise HomeAssistantError("Aqara notification requires reported Alarm and Music status")
+            status = parse_monitoring_value(reported.value, (0, 1))
+            timestamp = reported.timestamp_ms
+            if status is None or timestamp is None or timestamp < MIN_NOTIFICATION_TIMESTAMP_MS:
+                raise HomeAssistantError("Aqara notification status has no usable value or sample time")
+            # A recent push can be newer than the separate cloud value query.
+            live = self.coordinator.latest_observation(resource)
+            if live is not None:
+                live_status = parse_monitoring_value(live.value, (0, 1))
+                live_time = live.timestamp_ms
+                if (live_time or 0) < MIN_NOTIFICATION_TIMESTAMP_MS:
+                    live_time = None
+                if live_time is None and live_status == 1 and (
+                    0 <= now - int(live.received_at.timestamp() * 1000) <= IDLE_VALIDITY_MS
+                ):
+                    raise HomeAssistantError("Aqara reported a recent active sound with unknown ordering")
+                if live_time is not None and live_status is not None and (
+                    live_time > timestamp or (live_time == timestamp and live_status == 1)
+                ):
+                    status, timestamp = live_status, live_time
+            fresh = now - timestamp <= IDLE_VALIDITY_MS
+            if fresh and status != 0:
+                raise HomeAssistantError("Aqara reported recent active Alarm or Music status")
+            if not fresh and not isolated_check:
+                raise HomeAssistantError("Aqara Alarm or Music status is historical; isolated manual commissioning is required")
+
+    async def play_notification(
+        self, *, ringtone=None, custom=None, volume: int, isolated_check: bool = False
+    ) -> dict[str, Any]:
+        """Prepare persistent Music parameters, then issue a single unverified start."""
+        async with self._lock:
+            self._require(NOTIFICATION_CAPABILITY)
+            tone = notification_tone(ringtone, custom, custom_ringtones(self._entry.options, self.did))
+            volume = notification_volume(volume)
+            expected = {MUSIC_DURATION: 0, MUSIC_TONE: tone, MUSIC_VOLUME: volume}
+            current = await self._read_notification_resources()
+            self._require_notification_idle(current, isolated_check)
+            if any(
+                current.get(resource) is None or not current[resource].valid
+                or (current[resource].timestamp_ms or 0) < MIN_NOTIFICATION_TIMESTAMP_MS
+                or parse_monitoring_value(current[resource].value, (-1, None)) is None
+                for resource in expected
+            ):
+                raise HomeAssistantError("Aqara did not return the Music parameters with usable timestamps")
+
+            changed = {}
+            for resource, value in expected.items():
+                if parse_monitoring_value(current[resource].value, (-1, None)) != value:
+                    changed[resource] = time.time_ns() // 1_000_000
+                    await self._write(NOTIFICATION_CAPABILITY, {resource: value})
+
+            if changed:
+                observed = await self._read_notification_resources()
+                self.command_outcome = "observed_unconfirmed"
+                for resource, value in expected.items():
+                    row = observed.get(resource)
+                    if row is None or not row.valid or parse_monitoring_value(row.value, (0, None)) != value:
+                        raise HomeAssistantError("Aqara Music parameters were not confirmed; playback was not requested")
+                    if resource in changed and (
+                        row.timestamp_ms is None
+                        or row.timestamp_ms <= current[resource].timestamp_ms
+                        or row.timestamp_ms < changed[resource] - 5000
+                    ):
+                        raise HomeAssistantError("Aqara returned cached Music parameters; playback was not requested")
+                self._require_notification_idle(observed, isolated_check)
+
+            await self._write(NOTIFICATION_CAPABILITY, {MUSIC_STATUS: 1})
+            return {"outcome": self.command_outcome, "ringtone_id": tone, "one_shot": True}
 
     async def move_curtain(self, capability: str, position: Any = None) -> None:
         async with self._lock:

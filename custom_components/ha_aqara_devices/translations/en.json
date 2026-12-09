@@ -38,13 +38,41 @@
     },
     "options": {
         "abort": {
+            "no_notification_hub": "No supported China M1S is loaded.",
             "no_actuators": "No supported Aqara actuator was discovered."
         },
         "step": {
+            "grouped_polling": {
+                "title": "Grouped polling",
+                "description": "Local request sizes and reconciliation intervals. Defaults keep the five-minute leak sensor cadence.",
+                "data": {
+                    "devices_per_request": "Maximum devices per request",
+                    "resources_per_request": "Maximum resource pairs per request",
+                    "leak_interval": "Leak sensors interval (seconds)",
+                    "hub_interval": "M1S interval (seconds)",
+                    "curtain_interval": "Curtains interval (seconds)",
+                    "lock_interval": "A100 Pro interval (seconds)"
+                }
+            },
+            "custom_ringtones": {
+                "title": "Installed M1S ringtones",
+                "data": {
+                    "device": "China M1S"
+                }
+            },
+            "custom_slots": {
+                "title": "Installed M1S ringtones",
+                "description": "Enter up to five installed slots, one per line as 101=Name. Leave blank to remove the aliases.",
+                "data": {
+                    "slots": "Installed slot names"
+                }
+            },
             "init": {
                 "title": "Aqara Devices",
                 "description": "Choose which Aqara settings you want to update.",
                 "menu_options": {
+                    "grouped_polling": "Grouped polling",
+                    "custom_ringtones": "Installed M1S ringtones",
                     "account_bridge": "Account and bridge",
                     "go2rtc": "go2rtc",
                     "camera_streams": "Camera streams",
@@ -135,6 +163,7 @@
             }
         },
         "error": {
+            "invalid_ringtone_slots": "Use unique installed slot numbers from 101–130 and distinct names, up to five records.",
             "auth": "Authentication failed, please verify the account, region, and authorization code.",
             "integration_not_loaded": "The integration must be loaded before camera streams can be configured.",
             "no_camera_devices": "No supported Aqara camera devices are currently discovered.",
@@ -257,6 +286,7 @@
             }
         },
         "sensor": {
+            "local_api_requests": {"name": "Local API requests today"},
             "engineering_status": {
                 "name": "Engineering status",
                 "state": {
@@ -775,6 +805,77 @@
         "camera": {
             "live_stream": {
                 "name": "Live stream"
+            }
+        }
+    },
+    "services": {
+        "play_notification": {
+            "name": "Play M1S notification",
+            "description": "Prepare one-shot Music playback and report cloud acceptance.",
+            "fields": {
+                "device_id": {
+                    "name": "Hub",
+                    "description": "Select a commissioned China M1S."
+                },
+                "ringtone": {
+                    "name": "Built-in ringtone",
+                    "description": "Choose a tone or specify a custom ringtone below."
+                },
+                "custom_ringtone": {
+                    "name": "Custom ringtone",
+                    "description": "Configured slot number or local alias."
+                },
+                "volume": {
+                    "name": "Playback volume"
+                },
+                "isolated_manual_check": {
+                    "name": "Isolated manual commissioning check",
+                    "description": "Direct administrator test on an isolated, physically idle hub."
+                }
+            }
+        },
+        "discover_scenes": {
+            "name": "Discover Aqara scenes",
+            "description": "Read the subject's visible scene metadata.",
+            "fields": {
+                "device_id": {
+                    "name": "Subject device"
+                },
+                "scene_id": {
+                    "name": "Listed scene ID",
+                    "description": "Optional detail read for a listed scene."
+                }
+            }
+        }
+    },
+    "selector": {
+        "m1s_builtin_ringtone": {
+            "options": {
+                "0": "Police siren 1",
+                "1": "Police siren 2",
+                "2": "Safety incident sound",
+                "3": "Missile countdown",
+                "4": "Ghost scream",
+                "5": "Sniper rifle",
+                "6": "Battle sound",
+                "7": "Air raid alarm",
+                "8": "Dog barking",
+                "10": "Doorbell sound",
+                "11": "Knocking sound",
+                "12": "Funny sound",
+                "13": "Alarm clock sound",
+                "14": "Arming sound",
+                "15": "Disarming sound",
+                "20": "MiMix",
+                "21": "Enthusiastic",
+                "22": "GuitarClassic",
+                "23": "IceWorldPiano",
+                "24": "LeisureTime",
+                "25": "Childhood",
+                "26": "MorningStreamlet",
+                "27": "MusixBox",
+                "28": "Orange",
+                "29": "Thinker"
             }
         }
     }

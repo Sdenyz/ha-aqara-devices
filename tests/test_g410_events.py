@@ -159,7 +159,10 @@ def _import_test_modules():
     class AqaraAuthError(RuntimeError):
         pass
 
-    stub(f"{PACKAGE}.api", AqaraApi=object, AqaraAuthError=AqaraAuthError)
+    stub(
+        f"{PACKAGE}.api", AqaraApi=object, AqaraAuthError=AqaraAuthError,
+        ResourceQueryRejected=type("ResourceQueryRejected", (RuntimeError,), {}),
+    )
     stub(
         f"{PACKAGE}.device_info",
         build_child_device_info=lambda *args: {},
@@ -185,6 +188,10 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.child_devices"),
             importlib.import_module(f"{PACKAGE}.light"),
             importlib.import_module(f"{PACKAGE}.monitored"),
+            importlib.import_module(f"{PACKAGE}.polling"),
+            importlib.import_module(f"{PACKAGE}.observations"),
+            importlib.import_module(f"{PACKAGE}.audio"),
+            importlib.import_module(f"{PACKAGE}.scenes"),
             importlib.import_module(f"{PACKAGE}.actuators"),
             importlib.import_module(f"{PACKAGE}.siren"),
             importlib.import_module(f"{PACKAGE}.diagnostics"),
@@ -207,6 +214,10 @@ def _import_test_modules():
     child_devices_module,
     light_module,
     monitored_module,
+    polling_module,
+    observations_module,
+    audio_module,
+    scenes_module,
     actuators_module,
     siren_module,
     diagnostics_module,
@@ -1228,20 +1239,20 @@ class LeakReconciliationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_independent_scheduler_polls_despite_push_during_wait(self):
         coordinator, manager = self.setup_leak()
-        coordinator.async_refresh = AsyncMock()
-
-        async def tick(_seconds):
-            if coordinator.async_refresh.await_count == 1:
-                manager._apply_events("batch", [
-                    {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}
-                ])
-                return
-            raise asyncio.CancelledError
-
-        with patch.object(monitored_module.asyncio, "sleep", side_effect=tick):
-            with self.assertRaises(asyncio.CancelledError):
-                await monitored_module.poll_monitored_devices([coordinator])
-        self.assertEqual(coordinator.async_refresh.await_count, 2)
+        api = SimpleNamespace(
+            get_resource_observations=AsyncMock(return_value={
+                "fixture-leak": {"8.0.2008": poll_observation("fixture-leak", "8.0.2008", 3045)}
+            }), rate_limited=False,
+        )
+        poller = polling_module.GroupedPoller(api, [coordinator], {})
+        await poller.poll_due(1000)
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}
+        ])
+        await poller.poll_due(1299)
+        api.get_resource_observations.assert_awaited_once()
+        await poller.poll_due(1300)
+        self.assertEqual(api.get_resource_observations.await_count, 2)
         self.assertIsNone(coordinator.update_interval)
 
 
@@ -1400,12 +1411,19 @@ class CommissionedActuatorTests(unittest.IsolatedAsyncioTestCase):
 
 class ProductionReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_poll_sweep_isolates_an_unexpected_device_failure(self):
-        failed = SimpleNamespace(async_refresh=AsyncMock(side_effect=ValueError("fixture")))
-        healthy = SimpleNamespace(async_refresh=AsyncMock())
-        with patch.object(monitored_module.asyncio, "sleep", side_effect=asyncio.CancelledError):
-            with self.assertRaises(asyncio.CancelledError):
-                await monitored_module.poll_monitored_devices([failed, healthy])
-        healthy.async_refresh.assert_awaited_once()
+        failed = poll_target("failed")
+        healthy = poll_target("healthy")
+        failed.apply_poll.side_effect = ValueError("fixture")
+        api = SimpleNamespace(
+            get_resource_observations=AsyncMock(return_value={
+                "failed": {"r": poll_observation("failed", "r", 1)},
+                "healthy": {"r": poll_observation("healthy", "r", 2)},
+            }), rate_limited=False,
+        )
+        poller = polling_module.GroupedPoller(api, [failed, healthy], {})
+        await poller.poll_due(1000)
+        failed.apply_poll.assert_called_once()
+        healthy.apply_poll.assert_called_once()
 
     async def test_heartbeat_only_stream_has_read_timeout_and_discards_partial_eof(self):
         from contextlib import asynccontextmanager
@@ -1479,3 +1497,255 @@ class ProductionReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(light, alarm)
         self.assertEqual([call.args[0]["data"] for call in api.res_write.await_args_list], [{status: 1}, {"14.1.111": 1}])
         self.assertEqual(controller.command_outcome, "accepted_unconfirmed")
+
+
+
+def poll_observation(did, rid, value, timestamp=None):
+    from datetime import UTC, datetime
+
+    return observations_module.ResourceObservation(
+        did, rid, value, timestamp, datetime.now(UTC), observations_module.ObservationSource.POLL
+    )
+
+
+def poll_target(did, model="lumi.gateway.acn004"):
+    return SimpleNamespace(subject_id=did, model=model, resource_ids=["r"], begin_poll=Mock(return_value={}), apply_poll=Mock())
+
+
+class GroupedResourceTests(unittest.IsolatedAsyncioTestCase):
+    def test_batch_limits_slice_one_device_and_keep_every_pair(self):
+        pairs = {"hub": ["r1", "r2", "r3"], "leak": ["r1"], "curtain": ["r2"]}
+        actual = list(polling_module.resource_batches(pairs, 2, 2))
+        self.assertEqual(actual, [{"hub": ["r1", "r2"]}, {"hub": ["r3"], "leak": ["r1"]}, {"curtain": ["r2"]}])
+
+    async def test_batch_partial_success_isolated_fallback_is_bounded(self):
+        missing = [poll_target(did) for did in ("a", "b", "c")]
+        healthy = poll_target("d", "lumi.sensor_wleak.aq1")
+        api = SimpleNamespace(rate_limited=False, get_resource_observations=AsyncMock())
+        api.get_resource_observations.side_effect = [
+            {}, {"d": {"r": poll_observation("d", "r", 1)}}, {}, {},
+            {}, {"d": {"r": poll_observation("d", "r", 2)}}, {},
+        ]
+        poller = polling_module.GroupedPoller(api, [*missing, healthy], {})
+        await poller.poll_due(1000)
+        self.assertEqual(api.get_resource_observations.await_count, 4)
+        self.assertEqual(healthy.apply_poll.call_args.args[1]["r"].value, 1)
+        self.assertTrue(all(not item.apply_poll.call_args.args[1] for item in missing))
+        await poller.poll_due(1300)
+        self.assertEqual(api.get_resource_observations.await_count, 7)
+        api.get_resource_observations.assert_awaited_with({"c": ["r"]})
+
+    async def test_grouped_timed_response_does_not_replace_newer_push(self):
+        coordinator, manager = LeakReconciliationTests().setup_leak()
+        before = coordinator.begin_poll()
+        rid = "3.1.85"
+        manager._apply_events("batch", [
+            {"subjectId": "fixture-leak", "resourceId": rid, "value": 1, "time": 200}
+        ])
+        observations = {
+            rid: poll_observation("fixture-leak", rid, 0, 199),
+            "8.0.2008": poll_observation("fixture-leak", "8.0.2008", 3045, 300),
+        }
+        coordinator.apply_poll(tuple(coordinator.resource_ids), observations, before)
+        self.assertEqual(coordinator.data[rid], 1)
+        self.assertEqual(coordinator.data["8.0.2008"], 3045)
+        self.assertEqual(coordinator.latest_observation(rid).source_timestamp, 200)
+
+    async def test_a100_grouped_poll_keeps_reported_state_apart_from_live_occurrences(self):
+        did = "fixture-lock"
+        rid = "13.17.85"
+        device = {"did": did, "deviceName": "Fixture lock", "model": "aqara.lock.acn001"}
+        coordinator = monitored_module.MonitoredCoordinator(
+            None, None, "lock", None, did, [rid], [{
+                "model": device["model"], "resource_id": rid, "state_key": "door_event", "value_bounds": (0, 5)
+            }]
+        )
+        manager = _manager(_Coordinator())
+        manager._a100_pro_locks = {did: device}
+        manager._a100_pro_coordinators = {did: coordinator}
+        manager._a100_pro_state = {}
+        entity = event_module.AqaraA100ProDoorEvent(coordinator, device)
+        await entity.async_added_to_hass()
+        now = 1_710_000_000_000
+        manager._live_events_after_ms = now - 500
+        with patch.object(push_module.time, "time_ns", return_value=now * 1_000_000):
+            for identity in ("fixture-1", "fixture-1", "fixture-2"):
+                manager._apply_events("batch", [
+                    {"subjectId": did, "resourceId": rid, "msgId": identity, "value": "3", "time": now}
+                ])
+                entity._handle_coordinator_update()
+        coordinator.apply_poll((rid,), {rid: poll_observation(did, rid, 1, now - 100)}, coordinator.begin_poll())
+        entity._handle_coordinator_update()
+        self.assertEqual(coordinator.data["door_event"], 3)
+        self.assertEqual(len(entity._triggered_events), 2)
+        coordinator.apply_poll((rid,), {rid: poll_observation(did, rid, 1, now + 100)}, coordinator.begin_poll())
+        entity._handle_coordinator_update()
+        self.assertEqual(coordinator.data["door_event"], 1)
+        self.assertEqual(len(entity._triggered_events), 2)
+
+    async def test_group_omission_does_not_reset_last_observation_or_mark_cloud_ok(self):
+        coordinator, manager = LeakReconciliationTests().setup_leak()
+        coordinator.async_set_update_error = Mock()
+        manager._apply_events("batch", [{"subjectId": "fixture-leak", "resourceId": "3.1.85", "value": 1}])
+        coordinator.apply_poll(tuple(coordinator.resource_ids), {}, coordinator.begin_poll())
+        self.assertEqual(coordinator.data["3.1.85"], 1)
+        self.assertFalse(coordinator.last_cloud_read_ok)
+        self.assertEqual(coordinator.last_poll_coverage, (0, 2))
+        coordinator.async_set_update_error.assert_called_once()
+
+
+class M1SNotificationTests(unittest.IsolatedAsyncioTestCase):
+    def controller(self, *additional_grants):
+        controller, api = CommissionedActuatorTests().actuator(
+            actuators_module.M1S_CN_MODEL, audio_module.NOTIFICATION_CAPABILITY, *additional_grants
+        )
+        controller.coordinator.latest_observation = Mock(return_value=None)
+        api.get_resource_observations = AsyncMock()
+        return controller, api
+
+    def observations(self, did, *, tone=22, volume=10, duration=0, alarm=0, music=0, age=2000):
+        from time import time_ns
+
+        ts = time_ns() // 1_000_000 - age
+        values = {
+            audio_module.MUSIC_DURATION: duration,
+            audio_module.MUSIC_TONE: tone,
+            audio_module.MUSIC_VOLUME: volume,
+            audio_module.ALARM_STATUS: alarm,
+            audio_module.MUSIC_STATUS: music,
+        }
+        return {did: {rid: poll_observation(did, rid, value, ts) for rid, value in values.items()}}
+
+    def test_all_catalog_ringtones_and_both_locale_selectors(self):
+        official = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15,
+                    20, 21, 22, 23, 24, 25, 26, 27, 28, 29}
+        self.assertEqual(set(audio_module.BUILTIN_RINGTONES), official)
+        for rid in official:
+            self.assertEqual(audio_module.notification_tone(str(rid), None, {}), rid)
+        for rid in (False, 9, 16, 101, 130):
+            with self.assertRaises(RuntimeError):
+                audio_module.notification_tone(rid, None, {})
+        for lang in ("en", "ru"):
+            path = ROOT / "custom_components" / "ha_aqara_devices" / "translations" / f"{lang}.json"
+            options = json.loads(path.read_text())["selector"]["m1s_builtin_ringtone"]["options"]
+            self.assertEqual(set(map(int, options)), official)
+
+    def test_custom_slots_require_explicit_installed_names_and_max_five(self):
+        slots = audio_module.parse_custom_ringtones("101=Entry tape\n109=Уведомление")
+        self.assertEqual(audio_module.notification_tone(None, "101", slots), 101)
+        self.assertEqual(audio_module.notification_tone(None, "уведомление", slots), 109)
+        with self.assertRaisesRegex(RuntimeError, "not configured"):
+            audio_module.notification_tone(None, 130, slots)
+        for invalid in ("100=Other", "131=Other", "101=Same\n120=same", "101=109",
+                        "\n".join(f"{n}=sound {n}" for n in range(101, 107))):
+            with self.assertRaises(ValueError):
+                audio_module.parse_custom_ringtones(invalid)
+
+    async def test_stale_active_status_allows_only_isolated_commissioning_with_fresh_idle_guard(self):
+        controller, api = self.controller()
+        api.get_resource_observations.return_value = self.observations(
+            controller.did, alarm=1, music=1, age=24 * 24 * 60 * 60 * 1000,
+        )
+        with self.assertRaisesRegex(RuntimeError, "historical"):
+            await controller.play_notification(ringtone=22, volume=10)
+        api.res_write.assert_not_awaited()
+        result = await controller.play_notification(ringtone=22, volume=10, isolated_check=True)
+        self.assertEqual(result["outcome"], "accepted_unconfirmed")
+        api.res_write.assert_awaited_once_with(
+            {"subjectId": controller.did, "data": {audio_module.MUSIC_STATUS: 1}}, retry_on_auth=False
+        )
+
+        api.res_write.reset_mock()
+        api.get_resource_observations.return_value = self.observations(controller.did, alarm=1)
+        with self.assertRaisesRegex(RuntimeError, "recent active"):
+            await controller.play_notification(ringtone=22, volume=10, isolated_check=True)
+        api.res_write.assert_not_awaited()
+
+    async def test_prepares_one_shot_parameters_separately_and_plays_custom_voice(self):
+        controller, api = self.controller()
+        controller._entry.options[audio_module.CONF_CUSTOM_RINGTONES] = {controller.did: {"101": "Entry tape"}}
+        api.get_resource_observations.side_effect = [
+            self.observations(controller.did, tone=10, duration=10, volume=40),
+            self.observations(controller.did, tone=101, volume=12, age=0),
+        ]
+        result = await controller.play_notification(custom="Entry tape", volume=12)
+        self.assertEqual(result, {"outcome": "accepted_unconfirmed", "ringtone_id": 101, "one_shot": True})
+        self.assertEqual([call.args[0]["data"] for call in api.res_write.await_args_list], [
+            {audio_module.MUSIC_DURATION: 0},
+            {audio_module.MUSIC_TONE: 101},
+            {audio_module.MUSIC_VOLUME: 12},
+            {audio_module.MUSIC_STATUS: 1},
+        ])
+        self.assertTrue(all(call.kwargs == {"retry_on_auth": False} for call in api.res_write.await_args_list))
+
+    async def test_cached_confirmation_and_missing_status_never_start_playback(self):
+        controller, api = self.controller()
+        previous = self.observations(controller.did, duration=1)
+        cached = self.observations(controller.did)
+        cached[controller.did][audio_module.MUSIC_DURATION] = poll_observation(
+            controller.did, audio_module.MUSIC_DURATION, 0,
+            previous[controller.did][audio_module.MUSIC_DURATION].source_timestamp,
+        )
+        api.get_resource_observations.side_effect = [previous, cached]
+        with self.assertRaisesRegex(RuntimeError, "cached Music parameters"):
+            await controller.play_notification(ringtone=22, volume=10)
+        api.res_write.assert_awaited_once_with(
+            {"subjectId": controller.did, "data": {audio_module.MUSIC_DURATION: 0}}, retry_on_auth=False
+        )
+
+        api.res_write.reset_mock()
+        api.get_resource_observations.side_effect = None
+        del cached[controller.did][audio_module.ALARM_STATUS]
+        api.get_resource_observations.return_value = cached
+        with self.assertRaisesRegex(RuntimeError, "requires reported Alarm"):
+            await controller.play_notification(ringtone=22, volume=10, isolated_check=True)
+        api.res_write.assert_not_awaited()
+
+    async def test_seconds_sized_alarm_time_cannot_be_acknowledged_as_historical(self):
+        controller, api = self.controller()
+        reports = self.observations(controller.did)
+        alarm = audio_module.ALARM_STATUS
+        reports[controller.did][alarm] = poll_observation(controller.did, alarm, 1, 1700000000)
+        api.get_resource_observations.return_value = reports
+        with self.assertRaisesRegex(RuntimeError, "no usable value or sample time"):
+            await controller.play_notification(ringtone=22, volume=10, isolated_check=True)
+        api.res_write.assert_not_awaited()
+
+    async def test_uncertain_start_is_not_resent(self):
+        controller, api = self.controller()
+        api.get_resource_observations.return_value = self.observations(controller.did)
+        api.res_write.side_effect = TimeoutError
+        with self.assertRaisesRegex(RuntimeError, "outcome is unknown"):
+            await controller.play_notification(ringtone=22, volume=10)
+        self.assertEqual(controller.command_outcome, "uncertain")
+        api.res_write.assert_awaited_once()
+
+    async def test_newer_recent_alarm_push_blocks_cloud_idle(self):
+        controller, api = self.controller()
+        api.get_resource_observations.return_value = self.observations(controller.did)
+        controller.coordinator.latest_observation.side_effect = (
+            lambda resource: self.observations(controller.did, alarm=1, age=0)[controller.did][resource]
+            if resource == audio_module.ALARM_STATUS else None
+        )
+        with self.assertRaisesRegex(RuntimeError, "recent active"):
+            await controller.play_notification(ringtone=22, volume=10, isolated_check=True)
+        api.res_write.assert_not_awaited()
+
+
+class SceneMetadataTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_708_keeps_only_listed_metadata(self):
+        api = SimpleNamespace(
+            query_scenes_by_subject=AsyncMock(return_value={"code": 0, "result": [
+                {"sceneId": "fixture-scene", "sceneName": "Тест", "openId": "fixture-private"}
+            ]}),
+            query_scene_detail=AsyncMock(return_value={"code": 708, "msgDetails": "Permission denied"}),
+        )
+        response = await scenes_module.read_scene_metadata(api, "fixture-hub", "fixture-scene")
+        self.assertEqual(response, {
+            "scene": {"scene_id": "fixture-scene", "name": "Тест"},
+            "detail_status": "deleted_or_not_authorized",
+        })
+        api.query_scene_detail.assert_awaited_once_with("fixture-scene")
+        with self.assertRaisesRegex(RuntimeError, "not visible"):
+            await scenes_module.read_scene_metadata(api, "fixture-hub", "some-other-scene")
+        api.query_scene_detail.assert_awaited_once()

@@ -26,6 +26,7 @@ from .child_devices import (
     child_specs_by_did,
 )
 from .const import (
+    A100_PRO_MODEL,
     A100_PRO_MODELS,
     ACN002_MODELS,
     BRIDGE_SANITY_INTERVAL_SECONDS,
@@ -78,6 +79,8 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    from .actions import register_actions
+
     async def _handle_open_pairing_mode(call: ServiceCall) -> None:
         did = str(call.data[ATTR_DID]).strip()
         api = _api_for_pairing_hub(hass, did)
@@ -106,6 +109,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         _handle_close_pairing_mode,
         schema=PAIRING_CLOSE_SERVICE_SCHEMA,
     )
+    register_actions(hass)
     return True
 
 
@@ -605,6 +609,8 @@ async def _async_start_bridge_with_retry(entry: ConfigEntry, bridge_manager) -> 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
+    from homeassistant.helpers.storage import Store
+
     from .api import AqaraApi, AqaraAuthError
     from .bridge_specs import (
         A100_PRO_STATE_SPECS,
@@ -620,8 +626,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         g410_state_specs_for_model,
     )
     from .camera_config import build_camera_candidates
+    from .monitored import MonitoredCoordinator
+    from .polling import GroupedPoller
     from .push import AqaraBridgePushManager
+    from .usage import UsageCounters
 
+    usage_store = Store(hass, 1, f"{DOMAIN}.usage.{entry.entry_id}", private=True)
+    usage = UsageCounters(usage_store, await usage_store.async_load())
     session = aiohttp_client.async_get_clientsession(hass)
 
     def _persist_auth(auth: dict[str, Any]) -> None:
@@ -638,6 +649,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         open_id=entry.data.get("open_id"),
         expires_at=entry.data.get("expires_at"),
         auth_updated_callback=_persist_auth,
+        usage=usage,
     )
 
     try:
@@ -727,21 +739,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "No Aqara G2H Pro, G3, G410, G4, M3, M100, M200, M1S China, A100, A100 Pro, ACN002, FP2, FP300, or U200 devices found"
             )
 
-    except (ConfigEntryAuthFailed, AqaraAuthError) as err:
+    except Exception as err:
+        await usage.async_flush()
         if isinstance(err, AqaraAuthError):
             raise ConfigEntryAuthFailed(str(err)) from err
-        raise
-    except ConfigEntryNotReady:
-        raise
-    except Exception as e:
-        raise ConfigEntryNotReady(f"Aqara setup not ready ({type(e).__name__})") from None
+        if isinstance(err, (ConfigEntryAuthFailed, ConfigEntryNotReady)):
+            raise
+        raise ConfigEntryNotReady(f"Aqara setup not ready ({type(err).__name__})") from None
 
     bridge_url = _entry_bridge_value(entry, CONF_BRIDGE_URL, DEFAULT_BRIDGE_URL)
     bridge_token = _entry_bridge_value(entry, CONF_BRIDGE_TOKEN)
     if not bridge_url or not bridge_token:
+        await usage.async_flush()
         raise ConfigEntryNotReady("Aqara bridge configuration missing. Update the integration options.")
 
-    from homeassistant.helpers.storage import Store
     from .leaks import LeakJournal
 
     leak_store = Store(hass, 1, f"{DOMAIN}.leaks.{entry.entry_id}", private=True)
@@ -776,10 +787,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     a100_pro_coordinators = _setup_device_state_coordinators(
         hass,
         api,
-        a100_pro_locks,
+        [device for device in a100_pro_locks if device["model"] != A100_PRO_MODEL],
         "a100-pro-state",
         A100_PRO_STATE_SPECS,
     )
+    for device in a100_pro_locks:
+        if device["model"] != A100_PRO_MODEL:
+            continue
+        did = device["did"]
+        specs = [
+            {
+                "resource_id": spec["api"],
+                "state_key": spec["inApp"],
+                "value_bounds": spec.get("value_bounds", (0, 2**32 - 1)),
+                "model": A100_PRO_MODEL,
+            }
+            for spec in A100_PRO_STATE_SPECS
+            if spec.get("api") and spec.get("queryable", True)
+        ]
+        a100_pro_coordinators[did] = MonitoredCoordinator(
+            hass, _LOGGER, f"{DOMAIN}-a100-pro-state", api, did,
+            [spec["resource_id"] for spec in specs], specs, entry=entry,
+        )
     acn002_coordinators = _setup_device_state_coordinators(
         hass,
         api,
@@ -808,8 +837,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         for device in monitored_devices
         if device.get("model") in CAPABILITIES and device["did"] in child_coordinators
     }
+    monitored = [
+        coordinator for group in (child_coordinators, a100_pro_coordinators)
+        for coordinator in group.values() if getattr(coordinator, "independent_polling", False)
+    ]
+    poller = GroupedPoller(api, monitored, entry.options, start_reauth=lambda: entry.async_start_reauth(hass))
     entry_data = {
         "api": api,
+        "usage": usage,
         "actuators": actuators,
         "leak_journal": leak_journal,
         "cameras": cameras,
@@ -879,6 +914,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except Exception:
         await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        await usage.async_flush()
         raise
 
     _register_child_devices(hass, entry, child_devices, supported_dids)
@@ -955,15 +991,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         child_resource_specs,
         child_polling_dids,
         active_subscriptions,
+        usage=usage,
     )
 
-    from .monitored import poll_monitored_devices
-
     entry_data["bridge_manager"] = bridge_manager
-    monitored = [c for c in child_coordinators.values() if getattr(c, "independent_polling", False)]
     if monitored:
         entry_data["poll_task"] = hass.async_create_background_task(
-            poll_monitored_devices(monitored), f"{DOMAIN} independent state polling"
+            poller.async_run(), f"{DOMAIN} grouped state polling"
         )
     entry_data["bridge_task"] = hass.async_create_background_task(
         _async_start_bridge_with_retry(entry, bridge_manager),
@@ -1021,7 +1055,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if bridge_manager is not None:
         await bridge_manager.async_stop()
 
-    if entry_data is not None and (journal := entry_data.get("leak_journal")) is not None:
-        await journal.async_flush()
+    if entry_data is not None:
+        if (journal := entry_data.get("leak_journal")) is not None:
+            await journal.async_flush()
+        if (usage := entry_data.get("usage")) is not None:
+            await usage.async_flush()
     domain_data.pop(entry.entry_id, None)
     return True

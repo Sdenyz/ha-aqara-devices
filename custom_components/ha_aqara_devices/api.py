@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import hashlib
@@ -27,6 +28,8 @@ from .const import (
     OPEN_API_PATH,
     TOKEN_REFRESH_REQUEST_MARGIN_SECONDS,
 )
+from .observations import ObservationSource, ResourceObservation, latest_by_resource, resource_observations
+from .usage import UsageCounters
 from .u200 import (
     U200_LOCK_ENDPOINT_ID,
     U200_LOCK_FUNCTION,
@@ -79,6 +82,14 @@ class AqaraAuthError(RuntimeError):
     """Raised when Aqara credentials are missing, expired, or rejected."""
 
 
+class ResourceQueryRejected(RuntimeError):
+    """An explicit non-success resource query response."""
+
+    def __init__(self, code: Any) -> None:
+        self.code = str(code) if str(code).isascii() and str(code).isdecimal() else "unknown"
+        super().__init__("Aqara resource query was rejected")
+
+
 class AqaraApi:
     """Aqara Open API client."""
 
@@ -95,6 +106,7 @@ class AqaraApi:
         open_id: str | None = None,
         expires_at: float | None = None,
         auth_updated_callback: Callable[[dict[str, Any]], None] | None = None,
+        usage: UsageCounters | None = None,
     ) -> None:
         area = (area or "OTHER").upper()
         if area not in AREAS:
@@ -110,6 +122,7 @@ class AqaraApi:
         self._appkey = str(app_key).strip()
         self._keyid = str(key_id).strip()
         self._session = session
+        self._usage = usage
         self._rate_limited_until = 0.0
         self._rate_limit_delay = 30
         self._access_token = access_token
@@ -220,6 +233,9 @@ class AqaraApi:
         if not isinstance(data, dict):
             return False
         code = str(data.get("code", ""))
+        if code == "708":
+            # Scene visibility/deletion errors are not token-expiry signals.
+            return False
         if code in {"108", "401", "403", "1005", "1006", "1008", "1013"}:
             return True
         message = str(data.get("message") or "").lower()
@@ -265,12 +281,18 @@ class AqaraApi:
             intent,
             authenticated,
         )
+        usage = self._usage
+        day = None
+        succeeded = rate_limited = False
         try:
             async with asyncio.timeout(15), self._request_slots:
-                if time.monotonic() < self._rate_limited_until:
+                if self.rate_limited:
                     raise RuntimeError("Aqara API rate-limit cooldown is active")
+                if usage is not None:
+                    day = usage.begin_http(intent)
                 async with self._session.post(url, data=body, headers=self._open_headers(access_token)) as resp:
                     if resp.status == 429:
+                        rate_limited = True
                         retry_after = str(getattr(resp, "headers", {}).get("Retry-After", ""))
                         delay = self._retry_after_seconds(retry_after)
                         self._rate_limited_until = max(
@@ -279,12 +301,16 @@ class AqaraApi:
                         self._rate_limit_delay = min(self._rate_limit_delay * 2, 300)
                         raise RuntimeError("Aqara API rate limit reached")
                     response_data = await self._decode_response(resp)
-                    if time.monotonic() >= self._rate_limited_until:
+                    code_ok = isinstance(response_data, dict) and str(response_data.get("code")) == "0"
+                    succeeded = 200 <= resp.status < 300 and code_ok
+                    if code_ok and not succeeded:
+                        raise RuntimeError("Aqara returned an unsuccessful HTTP status")
+                    if not self.rate_limited:
                         self._rate_limit_delay = 30
-        except Exception:
-            self.last_request_ok = False
-            raise
-        self.last_request_ok = isinstance(response_data, dict) and str(response_data.get("code")) == "0"
+        finally:
+            self.last_request_ok = succeeded
+            if usage is not None and day is not None:
+                usage.finish_http(day, intent, succeeded=succeeded, rate_limited=rate_limited)
         if not isinstance(response_data, dict):
             raise RuntimeError("Aqara API returned an invalid response")
         _LOGGER.debug(
@@ -467,23 +493,51 @@ class AqaraApi:
         }
         return await self.res_query(translated)
 
+    async def get_resource_observations(
+        self, requested: dict[str, Iterable[str]]
+    ) -> dict[str, dict[str, ResourceObservation]]:
+        """Read one group without implicit fan-out or inferred cross-device identity."""
+        resources = {
+            did: list(dict.fromkeys(resource for resource in resource_ids if resource))
+            for did, resource_ids in requested.items()
+            if did
+        }
+        query = [
+            {"subjectId": did, "resourceIds": resource_ids}
+            for did, resource_ids in resources.items()
+            if resource_ids
+        ]
+        if not query:
+            return {}
+        response = await self._open_request("query.resource.value", {"resources": query}, authenticated=True)
+        if str(response.get("code")) != "0":
+            raise ResourceQueryRejected(response.get("code"))
+        observations = resource_observations(
+            self._flatten_result_items(response),
+            {did: set(resource_ids) for did, resource_ids in resources.items()},
+            datetime.now(UTC),
+            ObservationSource.POLL,
+        )
+        returned = latest_by_resource(observations)
+        return {item["subjectId"]: returned.get(item["subjectId"], {}) for item in query}
+
     async def get_resource_values(self, did: str, resource_ids: Iterable[str]) -> dict[str, Any]:
+        """Return scalar values for existing individual-read clients."""
         options = list(dict.fromkeys(str(resource_id) for resource_id in resource_ids if resource_id))
         if not options:
             return {}
         data = await self.res_query({"data": [{"options": options, "subjectId": did}]})
         if not isinstance(data, dict) or str(data.get("code")) != "0":
             raise RuntimeError("Aqara resource value query failed")
-        requested = set(options)
-        values = {}
-        for item in self._flatten_result_items(data):
-            resource_id = str(item.get("resourceId") or item.get("attr") or "")
-            if resource_id not in requested or item.get("subjectId") not in (None, "", did):
-                continue
-            if str(item.get("statusCode", 0)) != "0":
-                continue
-            if (value := self._attr_value_from_item(item)) is not None:
-                values[resource_id] = value
+        observations = resource_observations(
+            self._flatten_result_items(data), {did: set(options)}, datetime.now(UTC),
+            ObservationSource.POLL, allow_unlabelled_single=True,
+        )
+        values = {
+            rid: observation.value
+            for rid, observation in latest_by_resource(observations).get(did, {}).items()
+            if observation.valid
+        }
         if not values:
             raise RuntimeError("Aqara resource value query returned no usable values")
         return values
@@ -495,6 +549,18 @@ class AqaraApi:
     async def unsubscribe_resources(self, subscriptions: list[dict[str, Any]]) -> Any:
         data = {"resources": subscriptions}
         return await self._open_request("config.resource.unsubscribe", data, authenticated=True)
+
+    async def query_scenes_by_subject(self, did: str) -> dict:
+        return await self._open_request(
+            "query.scene.listBySubjectId", {"subjectId": did},
+            authenticated=True, retry_on_auth=False,
+        )
+
+    async def query_scene_detail(self, scene_id: str) -> dict:
+        return await self._open_request(
+            "query.scene.detail", {"sceneId": scene_id},
+            authenticated=True, retry_on_auth=False,
+        )
 
     async def query_device_sub_info(self, did: str) -> Any:
         return await self._open_request("query.device.subInfo", {"did": did}, authenticated=True)
@@ -771,21 +837,22 @@ class AqaraApi:
             len(self._flatten_result_items(data)),
         )
 
-        grouped: Dict[str, list[dict]] = {}
-        for event in self._flatten_result_items(data):
-            rid = str(event.get("resourceId") or event.get("attr") or "")
-            if not rid:
-                continue
-            grouped.setdefault(rid, []).append(event)
+        grouped: dict[str, list[ResourceObservation]] = {}
+        for observation in resource_observations(
+            self._flatten_result_items(data), {did: set(resource_ids)}, datetime.now(UTC),
+            ObservationSource.HISTORY, allow_unlabelled_single=True,
+        ):
+            if observation.valid:
+                grouped.setdefault(observation.resource_id, []).append(observation)
 
         for spec in spec_list:
             rid = spec["history_resource"]
             desired = str(spec.get("history_value"))
             for event in grouped.get(rid, []):
-                value = str(event.get("value"))
+                value = str(event.value)
                 if value != desired:
                     continue
-                ts: Any = event.get("timeStamp") or event.get("timestamp") or event.get("time")
+                ts = event.source_timestamp
                 try:
                     ts_val = float(ts)
                 except (TypeError, ValueError):

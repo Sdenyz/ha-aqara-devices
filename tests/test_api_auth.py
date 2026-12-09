@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from types import ModuleType
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -121,6 +121,52 @@ class AqaraAuthTests(unittest.IsolatedAsyncioTestCase):
             api.refresh_access_token(force=True, rejected_token="old-access") for _ in range(4)
         ))
         self.assertEqual(len(session.requests), 1)
+
+    async def test_grouped_resource_response_preserves_subject_identity_and_timestamps(self):
+        session = _Session([{"code": 0, "result": [
+            {"subjectId": "hub", "resourceId": "r", "value": "44", "timeStamp": "1700000000020"},
+            {"subjectId": "leak", "resourceId": "r", "value": 1, "timeStamp": 1700000000030},
+            {"subjectId": "leak", "resourceId": "r", "value": 0, "timeStamp": 1700000000010},
+            {"subjectId": "hub", "resourceId": "another", "value": "wrong-device"},
+            {"subjectId": "foreign", "resourceId": "r", "value": 99},
+            {"resourceId": "r", "value": 99},
+            {"subjectId": "leak", "resourceId": "another", "value": 2, "statusCode": 13},
+        ]}])
+        api = api_module.AqaraApi(
+            "EU", session, app_id="app-id", app_key="app-key", key_id="key-id",
+            access_token="with-access", refresh_token="refresh-token",
+        )
+        results = await api.get_resource_observations({"hub": ["r"], "leak": ["r", "another"], "omitted": ["r"]})
+        self.assertEqual(session.requests[0]["data"]["data"]["resources"], [
+            {"subjectId": "hub", "resourceIds": ["r"]},
+            {"subjectId": "leak", "resourceIds": ["r", "another"]},
+            {"subjectId": "omitted", "resourceIds": ["r"]},
+        ])
+        self.assertEqual(results["hub"]["r"].source_timestamp, "1700000000020")
+        self.assertEqual(results["leak"]["r"].value, 1)
+        self.assertFalse(results["leak"]["another"].valid)
+        self.assertEqual(results["omitted"], {})
+        self.assertNotIn("foreign", results)
+
+    async def test_scene_permission_error_is_not_retried_and_http_attempts_are_counted(self):
+        usage = api_module.UsageCounters(Mock())
+        session = _Session([
+            {"code": 0, "result": []},
+            {"code": 708, "message": "Unauthorized for this scene"},
+        ])
+        api = api_module.AqaraApi(
+            "EU", session, app_id="app-id", app_key="app-key", key_id="key-id",
+            access_token="fixture-access", refresh_token="fixture-refresh", usage=usage,
+        )
+        await api.query_scenes_by_subject("fixture-hub")
+        response = await api.query_scene_detail("fixture-scene")
+        self.assertEqual(response["code"], 708)
+        self.assertEqual([call["data"]["intent"] for call in session.requests],
+                         ["query.scene.listBySubjectId", "query.scene.detail"])
+        today = usage.summary()["today"]
+        self.assertEqual(today["http_attempted"], 2)
+        self.assertEqual(today["http_succeeded"], 1)
+        self.assertEqual(today["http_failed"], 1)
 
     async def test_mutation_is_not_replayed_after_auth_error(self):
         session = _Session([{"code": 108}])
