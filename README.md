@@ -189,3 +189,5 @@ Want to see your language? Open an issue or submit a PR with new entries under `
 Development and hardware acceptance for the fork are documented in [HA08 Aqara Devices Extended](docs/ha08-aqara-devices-extended.md).
 
 Task 003 review and test procedures are in [production readiness](docs/ha08-production-readiness.md) and the [hardware acceptance checklist](docs/ha08-hardware-acceptance.md).
+
+Task 004 and the dev.4 action and polling contract are documented in [HA08 dev.4](docs/ha08-task-004.md).
