@@ -16,6 +16,8 @@ Task 003 updates are described in the [readiness review](ha08-production-readine
 
 Task 004 updates Music notifications, grouped polling and API diagnostics in the [dev.4 contract](ha08-task-004.md).
 
+Task 005 defines the native scene notification and maintenance actions in the [dev.5 HA12 contract](ha08-task-005.md).
+
 ## Resource and entity contract
 
 The following tables account for the 41 physical-model resource IDs supplied with the task. The IDs for inherited entities and config entries stay in their existing namespaces. New monitoring entities continue the child unique ID pattern `<did>_child_<resource-id>`, the night light uses `<did>_night_light`, the feedback cover uses `<did>_curtain_cover` and the door event uses `<did>_live_door_event`. Home Assistant assigns the actual entity IDs.

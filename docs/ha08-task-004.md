@@ -1,5 +1,7 @@
 # HA08 dev.4 review and operating contract
 
+For dev.5, see the [native scene action contract and migration](ha08-task-005.md).
+
 This is a commissioning build for Aqara M1S China and A100 Pro. It keeps the integration domain, existing entities, curtain support, leak journal, and account entry. No runtime dependency is added. The physical evidence below was supplied with Task 004. Software checks use synthetic data.
 
 ## Evidence and decisions

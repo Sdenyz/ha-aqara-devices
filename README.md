@@ -191,3 +191,5 @@ Development and hardware acceptance for the fork are documented in [HA08 Aqara D
 Task 003 review and test procedures are in [production readiness](docs/ha08-production-readiness.md) and the [hardware acceptance checklist](docs/ha08-hardware-acceptance.md).
 
 Task 004 and the dev.4 action and polling contract are documented in [HA08 dev.4](docs/ha08-task-004.md).
+
+Task 005 adds native Aqara scene notifications and bounded M1S night-light verification. See the [dev.5 action contract, installation and rollback](docs/ha08-task-005.md).
