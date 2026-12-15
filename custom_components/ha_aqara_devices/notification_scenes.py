@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 
 from .audio import BUILTIN_RINGTONES, CUSTOM_RINGTONES
+from .const import M1S_CN_MODEL
 
 DELETED_OR_DENIED_CODES = {"708", "716", "1202"}
 SCENE_NOTIFICATION_CAPABILITY = "scene_notification"
@@ -26,6 +27,7 @@ _SCENE_FIELDS = {
     "createTime", "updateTime", "modifyTime", "icon", "iconUrl",
 }
 _ACTION_FIELDS = {"subjectId", "actionDefinitionId", "params", "delayTime", "delayTimeUnit"}
+_ACTION_METADATA_FIELDS = {"model", "actionName"}
 _PARAM_FIELDS = {"paramId", "paramType", "paramUnit", "value"}
 
 
@@ -92,10 +94,10 @@ class NotificationSound:
     def matches_detail(
         self, detail: object, hub_id: str, position_id: str, scene_id: str, *, creation_name: str | None,
     ) -> bool:
+        """Match the scene identity and action. The caller handles omitted position evidence."""
         if not isinstance(detail, dict) or detail.keys() - _SCENE_FIELDS:
             return False
-        # The read is scoped to scene_id. A supplied ID must agree with that scope.
-        if detail.get("sceneId", scene_id) != scene_id or detail.get("positionId") != position_id:
+        if detail.get("sceneId") != scene_id or detail.get("positionId", position_id) != position_id:
             return False
         if creation_name is not None and any(
             detail.get(field, creation_name) != creation_name for field in ("name", "sceneName")
@@ -107,12 +109,19 @@ class NotificationSound:
         if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], dict):
             return False
         action = actions[0]
-        if action.keys() - _ACTION_FIELDS or action.get("subjectId") != hub_id or (
-            action.get("actionDefinitionId") != self.action_id
+        if (
+            action.keys() - _ACTION_FIELDS - _ACTION_METADATA_FIELDS
+            or action.get("subjectId") != hub_id
+            or action.get("actionDefinitionId") != self.action_id
+            or action.get("model", M1S_CN_MODEL) != M1S_CN_MODEL
+            or not isinstance(action.get("actionName", ""), str)
         ):
             return False
         delay = action.get("delayTime")
         if delay is not None and (type(delay) not in (int, str) or delay not in ("", "0", 0)):
+            return False
+        unit = action.get("delayTimeUnit")
+        if unit is not None and (type(unit) not in (int, str) or (unit != "" and delay not in ("0", 0))):
             return False
         params = action.get("params")
         if not isinstance(params, list) or len(params) != 2:

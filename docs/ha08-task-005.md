@@ -1,14 +1,14 @@
-# HA08 dev.5 native M1S scene notifications
+# HA08 native M1S scene notifications in dev.5 and dev.6
 
 ## Scope and evidence
 
-The baseline for this review is `7e2c7e99567e0298aeec42f96e2f96d315504bee`. dev.5 adds a native scene backend for the China M1S (`lumi.gateway.acn004`). It uses the existing HA integration domain, config entry, device registry and entity identities. A100 Pro stays read-only. The existing grouped-polling options, leak journal, curtain controls, API ledger and native RGB entities carry forward.
+Task 005 starts from `7e2c7e99567e0298aeec42f96e2f96d315504bee`. dev.5 adds a native scene backend for the China M1S (`lumi.gateway.acn004`). Task 005.1 starts from `90170b44d9cb5eecd6a13fcdba35a4918097cbed` and corrects scene detail and position validation in dev.6. The existing HA integration domain, config entry, device registry and entity identities carry forward with the grouped-polling options, leak journal, curtain controls, read-only A100 Pro, API ledger and native RGB entities.
 
 The December 9–15 hardware observations supplied with Task 005 were recorded on M1S Gen 1 firmware `4.5.20_0023.0024`, China Mainland Open API v3, HA Core 2026.12.1 and Aqara RocketMQ Bridge 1.1.2. The developer application created, read and repeatedly ran one scene for built-in tone 10 at volume 10 and one for the installed custom slot 101 at volume 10. No Music or Alarm reset was needed. An API scene reported `localize=1`. Offline operation from an Open API request remains unverified. Native Aqara Home scene listing and detail permissions may differ from developer application permissions. The earlier detail read returned 708.
 
 On that hub, a ringtone scene sent during a physically verified leak alarm returned code 0 while the alarm continued and the ringtone stayed inaudible. A native leak alarm also interrupted custom playback already in progress. These two observations support independent native priority on that firmware. They leave priority on other hardware, other alarm types and other scenes unverified. Alarm `14.1.111` and Music `14.3.111` can stay at 1 after audible playback ends. HA labels these as last reports. A scene execution ACK establishes acceptance by Aqara. Audible output, duration and priority require physical observations.
 
-The three official documentation URLs could be identified but Cloud returned HTTP 403 at the proxy. The checked-in wire fixtures take the outer envelopes from public SDK source and the tone IDs, parameter types and units from the supplied hardware observations. The complete vendor detail response was unavailable as an anonymized fixture. The parser accepts the conservative response shape below and blocks unknown executable fields, undisclosed position, action changes and nonzero delays. A returned scope or metadata variation needs an anonymized example before widening the parser. [Aqara Scene Management](https://opendoc.aqara.com/en/docs/developmanual/apiDocument/SceneManagement.html) · [Position Management](https://opendoc.aqara.com/en/docs/developmanual/apiDocument/PositionManagement.html) · [Linkage Introduction](https://opendoc.aqara.com/en/docs/developmanual/appendix/LinkageIntroduction.html)
+The official documentation URLs returned HTTP 403 at the proxy. The request envelopes were cross-checked against public SDK source. The December 10 detail response supplied for Task 005.1 is now a regression fixture. Its result omits `positionId`. The action includes `model`, `actionName`, `delayTime: "0"` and `delayTimeUnit: "1"`. dev.6 recognizes those fields and checks the model when supplied. Exact scene and hub IDs, a single Music action, parameter IDs, values, types and units, and zero delay are still required. [Anonymized M1S detail fixture](../tests/fixtures/aqara_m1s_scene_detail.json) · [Aqara Scene Management](https://opendoc.aqara.com/en/docs/developmanual/apiDocument/SceneManagement.html) · [Position Management](https://opendoc.aqara.com/en/docs/developmanual/apiDocument/PositionManagement.html) · [Linkage Introduction](https://opendoc.aqara.com/en/docs/developmanual/appendix/LinkageIntroduction.html)
 
 ## Implementation and alternatives
 
@@ -25,8 +25,8 @@ The three official documentation URLs could be identified but Cloud returned HTT
 | `query.position.info` | Numeric `pageNum` and `pageSize`. Cold provisioning checks the position from the device inventory. A scoped `query.position.detail` with `positionIds` can confirm an exact room if the paged list shows only homes. |
 | `query.ifttt.action` | `models` containing the China M1S model. A new scene requires the requested definition in the returned catalog. |
 | `config.scene.create` | `name`, explicit `positionId` and `action` containing one item. The action uses the catalog fields below. The create result supplies `sceneId`. |
-| `query.scene.detail` | `sceneId`. The scoped scene result must carry the expected position and one matching action. A supplied scene ID must agree with the request. |
-| `query.scene.listByPositionId` | `positionId`, numeric `pageNum` and `pageSize`. Read together with the subject list only when reconciling an uncertain creation. |
+| `query.scene.detail` | `sceneId`. The scoped scene result must echo the exact scene ID and one matching action. A supplied `positionId` must match the selected position. |
+| `query.scene.listByPositionId` | `positionId`, numeric `pageNum` and `pageSize`. Used for reconciliation and for current position evidence when a detail response omits the position. |
 | `query.scene.listBySubjectId` | `subjectId`. Used for read-only scene discovery and for a second scoped view during uncertain creation reconciliation. |
 | `config.scene.run` | Single `sceneId` from the validated registry record. |
 | `config.scene.delete` | Single exact, confirmed `sceneId` for a currently validated integration-owned scene. See removal below. |
@@ -70,13 +70,38 @@ The success response contains `outcome: accepted_unconfirmed`, `ringtone_id` and
 
 1. Use `operation: list` with the hub only to review local registrations. Names and Aqara scene IDs in this administrator response may be private. Downloaded diagnostics contain counts and statuses.
 2. Use `prepare` with an exact sound and volume. A missing definition goes through position, catalog and safety checks. HA synchronously commits a unique marker in a private, versioned journal before sending the create call. After an explicit create result, the returned ID and the named single action are read back and validated. Repeated preparation revalidates or reconciles the existing record.
-3. An ambiguous creation holds its reserved slot across restart and blocks further creation for that hub. Repeat `prepare` with the original definition to reconcile against both scoped listings and a matching detail. If the result is unique, the record is marked recovered. An administrator can also identify the exact scene ID in the developer application and pass it to `adopt` with the original sound and volume. Matching the marker alone confers no ownership. An empty or incomplete listing leaves the reservation in place. A developer console or vendor support can establish what happened when both views omit the scene.
-4. Use `adopt` with a specific existing `scene_id` and exact sound and volume. Detail must prove that it belongs to the selected position and drives that M1S with one immediate, compatible Music action. The integration can detach an adopted or recovered registration. Set `operation: detach` and enter the exact `scene_id` again as `confirmation`. The corresponding Aqara scene remains in the account.
-5. For cloud deletion, use `operation: delete` with the exact registered `scene_id` repeated as `confirmation`. The record must have an original create response from this entry. HA first validates its current detail, including the created name and position, and writes a durable deletion reservation. A timeout keeps the scene blocked. A subsequent explicit deletion can reconcile a confirmed absence or verify that the exact owned scene is still present. A 708 response alone cannot establish absence. Removal, reload and uninstall leave vendor scenes intact. A renamed or modified scene needs manual review in the authorized developer application.
+3. An ambiguous creation holds its reserved slot across restart and blocks further creation for that hub. Repeat `prepare` with the original definition to reconcile against both scoped listings and a matching detail. A unique matching ID and verified current position permit recovery. An administrator can also select the exact scene ID in the developer application and pass it to `adopt` with the original sound and volume. An empty or incomplete listing leaves the reservation in place. A developer console or vendor support can establish what happened when both views omit the scene.
+4. Use `adopt` with a specific existing `scene_id` and exact sound and volume. HA verifies one compatible Music action on that M1S and confirms the scene's current position. To detach an adopted or recovered registration, set `operation: detach` and repeat the exact `scene_id` as `confirmation`. The corresponding Aqara scene remains in the account.
+5. For cloud deletion, use `operation: delete` with the exact registered `scene_id` repeated as `confirmation`. The record must have an original create response from this entry. HA verifies the created name, exact action and current position before writing a durable deletion reservation. A timeout keeps the scene blocked. A subsequent explicit deletion can reconcile a confirmed absence or verify that the exact owned scene is still present. A 708 response alone cannot establish absence. Removal, reload and uninstall leave vendor scenes intact. A renamed or modified scene needs manual review in the authorized developer application.
 
 **Configure → M1S notification scenes** sets a default registry capacity of eight definitions, adjustable from 1 to 24 per account entry. Owned, adopted and unresolved records count toward that limit. This is an integration limit. The vendor's scene and position quotas remain unverified. The store has a versioned, private atomic file in HA `.storage`. An unsupported or corrupt file disables scene operations while other device platforms continue. Back up the file before maintenance, especially if there are unresolved mutations.
 
 Default validation reads detail on every run. Aqara's run intent has no verified scene revision condition, so even this setting has a race between reading detail and dispatching execution. For a developer application with controlled editing access, an administrator can explicitly set an owned-scene validation lifetime from 1 to 300 seconds. During that interval a validated warm run normally makes one `config.scene.run` request. External edits during the window are invisible until validation. Adopted and recovered scenes read detail on every use. Restart clears cached verification. Known changed scenes are blocked. The engine does no scheduled scene reads or writes at startup.
+
+## Position evidence in dev.6
+
+For a scene created by the integration, HA verifies the hub's discovered position before creation, commits a reservation, sends the explicit `positionId`, and records the successful response's scene ID in that scoped registry. Current detail must match that ID, the creation marker and the exact single action for the hub. This proves creation provenance and supports preparation and playback when the current detail omits the position. It leaves current position membership unconfirmed. An explicit position mismatch in a create response leaves the reservation unresolved. An explicit mismatch in detail invalidates the scene.
+
+Adoption, recovery and revalidation of adopted or recovered scenes require independently verified current membership. Deletion requires both the original creation provenance and independently verified current membership. When detail omits `positionId`, the integration checks the requested position's paginated scene list for a row with the exact `sceneId` and an explicit matching `positionId`. The read is bounded to four pages at 50 rows per request and respects the reported total count. An ID or name alone does not establish membership. An incomplete or denied list leaves the position unverified. A conflicting explicit position is rejected. The time spent on the listing counts against the detail-to-dispatch validation window. SDK source confirms the query parameters and pagination. The row shape and exact membership behavior still need a hardware response. [Position-scoped list request in the public SDK](https://github.com/danielcy/aqara_python_sdk/blob/fcc9d10748cfa1b065c73e48a0b69477b8335d0d/src/aqara_python_sdk/client.py#L54-L67)
+
+If a prior dev.5 preparation saved an owned scene as invalid, run `manage_notification_scene` with `operation: prepare` and the same hub, sound and volume in dev.6. This revalidates the existing scene ID. The registry schema and ownership are unchanged.
+
+### Read-only operator verification
+
+Use the same Aqara developer application and the exact `positionId` assigned to the test M1S in device discovery. Run this read-only request for an existing test scene. Increment `pageNum` if the scene is on a later page.
+
+```json
+{
+  "intent": "query.scene.listByPositionId",
+  "data": {
+    "positionId": "<M1S positionId>",
+    "pageNum": 1,
+    "pageSize": 50
+  }
+}
+```
+
+Share the anonymized response for the page containing the same scene ID as `query.scene.detail`. Preserve the response wrapper, `code`, `totalCount`, and whether the matching row carries `sceneId` and `positionId`. Use consistent placeholder IDs and omit credentials and household names. If the row omits `positionId`, the capture helps determine what evidence the endpoint exposes. Confirmation of current membership for adoption, recovery or deletion remains pending in that case.
 
 ## Leak safety and ordering
 
@@ -94,7 +119,7 @@ The dev.5 transaction checks timestamped mode and values, avoids sending an alre
 
 ## API cost and diagnostics
 
-Keep the existing 4-device, 32-resource, 300-second settings for the supplied installation. For 12 devices, a sweep that fits in three grouped requests uses about 864 routine read attempts/day. Resource boundaries, cohort timing, omitted devices, token refresh, bridge subscription traffic and other actions can increase that total. A cold new definition uses a position read, catalog read, create and detail under a typical available-position response. Strict playback uses detail and run. An optional warm owned-scene execution typically uses run only. A read failure, expired authorization or reconnect adds confirmation or recovery requests in the bounded paths above.
+Keep the existing 4-device, 32-resource, 300-second settings for the supplied installation. For 12 devices, a sweep that fits in three grouped requests uses about 864 routine read attempts/day. Resource boundaries, cohort timing, omitted devices, token refresh, bridge subscription traffic and other actions can increase that total. A cold new definition uses a position read, catalog read, create and detail under a typical available-position response. Strict playback of an owned scene uses detail and run. An optional warm owned-scene execution typically uses run only. Adopted or recovered scenes whose detail omits the position also require the bounded position listing before run.
 
 The supplied December 15 account figures were 6,600 requests and 1,939 pushes, or 8,539 combined against 100,000 monthly, with 1,991,202 remaining cumulative. These include manual tests and provider reporting lag. The existing local ledger counts scene operations by intent and includes all attempted HTTP calls. It provides a local measurement of traffic. The provider's billing method for grouped reads and push usage remains unverified.
 
@@ -105,22 +130,22 @@ Downloaded HA diagnostics include registry size, unresolved mutations, last vali
 Upgrade uses the same entry, registry, aliases and polling options. dev.4 had no scene registry to migrate. The first successful native management operation persists the new versioned records. The direct-resource grant remains separate. Use a staged Git checkout and an isolated HA instance. Set `HA08_COMMIT` to the full commit from Draft PR #1 and `HA08_CONFIG` to that instance's configuration directory. Back up the configuration and protect the backup as it contains credentials. Review the archived integration before stopping Core.
 
 ```bash
-HA08_COMMIT='<full dev.5 commit SHA from the review>'
+HA08_COMMIT='<full reviewed commit SHA>'
 HA08_CONFIG='/path/to/isolated-ha-config'
 git fetch origin ha08/m1s-cn-support
 git cat-file -e "$HA08_COMMIT^{commit}"
-HA08_STAGE=$(mktemp -d "$HA08_CONFIG/.ha08-dev5.XXXXXX")
+HA08_STAGE=$(mktemp -d "$HA08_CONFIG/.ha08-upgrade.XXXXXX")
 git archive "$HA08_COMMIT" custom_components/ha_aqara_devices | tar -x -C "$HA08_STAGE"
 ha core stop
-mv "$HA08_CONFIG/custom_components/ha_aqara_devices" "$HA08_STAGE/dev4"
+mv "$HA08_CONFIG/custom_components/ha_aqara_devices" "$HA08_STAGE/pre-upgrade"
 if ! mv "$HA08_STAGE/custom_components/ha_aqara_devices" "$HA08_CONFIG/custom_components/"; then
-  mv "$HA08_STAGE/dev4" "$HA08_CONFIG/custom_components/ha_aqara_devices"
+  mv "$HA08_STAGE/pre-upgrade" "$HA08_CONFIG/custom_components/ha_aqara_devices"
   exit 1
 fi
 ha core start
 ```
 
-For rollback, pause newly configured notification automations and revoke any experimental direct Music grant before restoring dev.4. In dev.4 the original `play_notification` name selects the legacy backend. Stop Core, move the dev.5 component aside, restore `dev4` from the backup directory and restart. Keep the same config entry and current credentials. dev.4 ignores the scene grant and the private scene registry, and the vendor scenes can be maintained later. Existing device and entity identifiers, histories, labels and areas are preserved by the entry and registry. Keep the component directory under one update owner while testing.
+For rollback, pause newly configured notification automations. If restoring dev.4, revoke any experimental direct Music grant first. In dev.4 the original `play_notification` name selects the legacy backend. Stop Core, move the upgraded component aside, restore `pre-upgrade` from the backup directory and restart. Keep the same config entry and current credentials. dev.4 ignores the scene grant and private scene registry. Restoring dev.5 restores its original detail parser. Existing device and entity identifiers, histories, labels and areas are preserved by the entry and registry. Keep the component directory under one update owner while testing.
 
 ## Operator procedure for an exposed access token
 
@@ -135,6 +160,8 @@ Start with the [hardware acceptance checklist](ha08-hardware-acceptance.md). Pri
 The automation fixtures are synthetic. The baseline has 115 tests and 147 subtests. dev.5 passes 148 tests and 147 subtests. The offline lifecycle passed on Core 2024.6.0 and 2026.12.1, including the service selector, registry restart, disabled grants, prepared-scene playback, leak denial and safe startup. Hassfest validated one integration. Ruff's selected rules and compilation passed. The local test environment dependency audit found no known vulnerabilities. Bandit reported the baseline findings, including the vendor-required MD5 signature. The draft review records the full HACS run and its environmental limits.
 
 The second diff pass traced each scene mutation from the HA authority check to the signed request. It checked scope binding, reservation durability, concurrent admission, cancellation, guarded refresh, partial subscriptions, timestamp ordering and the rollback interaction with the legacy action name. The code review and the tests establish software behavior with synthetic payloads. The hardware and provider acceptance items above remain open.
+
+For Task 005.1 the full suite passes 161 tests and 168 subtests. The captured detail shape is used in both the parser regression and the offline HA lifecycle fixture. Scene listing rows that prove membership are synthetic pending the read-only capture above. Requests to prepare, execute and delete continue to use the same SDK-derived envelopes.
 
 ```bash
 .venv/bin/pytest -q

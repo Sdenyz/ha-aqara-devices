@@ -1,0 +1,34 @@
+{
+  "code": 0,
+  "requestId": "fixture-request",
+  "message": "Success",
+  "result": {
+    "localize": 1,
+    "sceneId": "AL.fixture",
+    "name": "HA08 Test Doorbell",
+    "action": [
+      {
+        "delayTimeUnit": "1",
+        "actionDefinitionId": "AD.lumi.gateway.music",
+        "model": "lumi.gateway.acn004",
+        "delayTime": "0",
+        "params": [
+          {
+            "paramType": "0",
+            "paramUnit": "",
+            "paramId": "PD.musicIndex",
+            "value": "10"
+          },
+          {
+            "paramType": "1",
+            "paramUnit": "%",
+            "paramId": "PD.vol",
+            "value": "10"
+          }
+        ],
+        "subjectId": "lumi1.fixture",
+        "actionName": "Play assigned ringtone"
+      }
+    ]
+  }
+}

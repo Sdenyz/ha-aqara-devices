@@ -60,7 +60,8 @@ _MESSAGES = {
     "notification_scene_missing": "Prepare or explicitly adopt a scene for this tone and volume first.",
     "notification_scene_invalid": "The scene does not match one immediate Music action for this hub, position, tone and volume.",
     "notification_scene_unavailable": "Aqara could not provide the requested scene. It may have been removed or access may have changed.",
-    "notification_scene_validation_expired": "The scene validation expired before dispatch. Request a fresh notification.",
+    "notification_scene_unvalidated": "Aqara did not independently confirm this scene in the selected position.",
+    "notification_scene_validation_expired": "The scene validation expired before dispatch. Start the operation again to revalidate the scene.",
     "notification_scene_rejected": "Aqara rejected the requested scene operation.",
     "notification_position_unknown": "Aqara did not confirm the position assigned to this hub.",
     "notification_catalog_missing": "Aqara did not advertise the requested Music action for this M1S model.",
@@ -241,16 +242,56 @@ class SceneNotifications:
         ):
             raise SceneNotificationError("notification_position_unknown")
 
-    async def _detail(self, record: SceneRecord) -> tuple[str, str]:
+    async def _read_position_scenes(self, position: str) -> list[dict] | None:
+        """Read a bounded, complete position listing for validation or recovery."""
+        scenes = []
+        received = 0
+        for page in range(1, _MAX_PAGES + 1):
+            response = await self._read(self._api.query_scenes_by_position, position, page, _PAGE_SIZE)
+            rows = result_rows(response)
+            if response_code(response) != "0" or rows is None:
+                return None
+            scenes.extend(row for row in rows if isinstance(row, dict))
+            received += len(rows)
+            result = response.get("result")
+            raw_total = result.get("totalCount") if isinstance(result, dict) else None
+            total = parse_monitoring_value(raw_total, (0, None))
+            if raw_total is not None and total is None:
+                break
+            if total == received or (total is None and len(rows) < _PAGE_SIZE):
+                return scenes
+            if not rows or (total is not None and total < received):
+                break
+        return None
+
+    async def _detail(
+        self, record: SceneRecord, *, require_current_position: bool = False, position_rows: list[dict] | None = None,
+    ) -> tuple[str, str, float]:
         response = await self._read(self._api.query_scene_detail, record.scene_id)
+        checked_at = monotonic()
         code = response_code(response)
         if code != "0":
-            return "unavailable", code
-        matches = record.sound.matches_detail(
-            response.get("result"), record.hub_id, record.position_id, record.scene_id,
-            creation_name=record.creation_name,
-        )
-        return ("valid" if matches else "invalid"), code
+            return "unavailable", code, checked_at
+        detail = response.get("result")
+        if not record.sound.matches_detail(
+            detail, record.hub_id, record.position_id, record.scene_id, creation_name=record.creation_name,
+        ):
+            return "invalid", code, checked_at
+
+        # A creation receipt binds the ID to the persisted request. That is enough
+        # to run this exact notification, while deletion needs current position evidence.
+        needs_position = "positionId" not in detail and (require_current_position or record.ownership != "owned")
+        if needs_position and position_rows is None:
+            position_rows = await self._read_position_scenes(record.position_id)
+        reported_positions = [
+            row["positionId"] for row in position_rows or ()
+            if row.get("sceneId") == record.scene_id and "positionId" in row
+        ]
+        if any(position != record.position_id for position in reported_positions):
+            return "invalid", code, checked_at
+        if needs_position and not reported_positions:
+            return "unvalidated", code, checked_at
+        return "valid", code, checked_at
 
     def _cache_valid_until(self, record: SceneRecord) -> float:
         # Adopted or recovered scenes are validated on each use. The creator of
@@ -265,8 +306,7 @@ class SceneNotifications:
 
     async def _validate(self, record: SceneRecord) -> SceneRecord:
         self._validated_at.pop(record.scene_id, None)
-        state, _ = await self._detail(record)
-        checked_at = monotonic()
+        state, _, checked_at = await self._detail(record)
         updated = replace(record, state=state, last_validated=datetime.now(UTC).isoformat())
         await self._update(record, updated)
         self._require_valid(state)
@@ -371,63 +411,66 @@ class SceneNotifications:
             await self._update(pending, None)
             raise SceneNotificationError("notification_scene_rejected")
         scene_id = aqara_id(result.get("sceneId")) if isinstance(result, dict) else None
-        if code != "0" or scene_id is None:
+        if code != "0" or scene_id is None or result.get("positionId", position) != position:
             raise SceneNotificationError("notification_create_uncertain")
         owned = replace(pending, scene_id=scene_id, ownership="owned", state="unvalidated")
         await self._update(pending, owned)
         return await self._validate(owned)
 
-    async def _adopt(self, record: SceneRecord, scene_id: str, previous: SceneRecord | None) -> SceneRecord:
-        candidate = replace(record, scene_id=scene_id)
-        state, _ = await self._detail(candidate)
+    async def _adopt(
+        self, candidate: SceneRecord, previous: SceneRecord | None, *, position_rows: list[dict] | None = None,
+    ) -> SceneRecord:
+        state, _, _ = await self._detail(candidate, position_rows=position_rows)
         self._require_valid(state)
         candidate = replace(candidate, state=state, last_validated=datetime.now(UTC).isoformat())
         await self._update(previous, candidate)
         return candidate
 
     async def _reconcile_create(self, pending: SceneRecord) -> SceneRecord:
-        ids = set()
-
-        def collect(response: dict) -> list:
-            rows = result_rows(response)
-            if response_code(response) != "0" or rows is None:
-                raise SceneNotificationError("notification_create_uncertain")
-            for row in rows:
-                if isinstance(row, dict) and (row.get("name") or row.get("sceneName")) == pending.creation_name:
-                    if scene_id := aqara_id(row.get("sceneId")):
-                        ids.add(scene_id)
-            return rows
-
-        for page in range(1, _MAX_PAGES + 1):
-            rows = collect(await self._read(self._api.query_scenes_by_position, pending.position_id, page, _PAGE_SIZE))
-            if len(rows) < _PAGE_SIZE:
-                break
-        else:
+        position_rows = await self._read_position_scenes(pending.position_id)
+        if position_rows is None:
             raise SceneNotificationError("notification_create_uncertain")
-        collect(await self._read(self._api.query_scenes_by_subject, pending.hub_id))
+        subject = await self._read(self._api.query_scenes_by_subject, pending.hub_id)
+        subject_rows = result_rows(subject)
+        if response_code(subject) != "0" or subject_rows is None:
+            raise SceneNotificationError("notification_create_uncertain")
+        ids = {
+            scene_id for row in (*position_rows, *subject_rows)
+            if isinstance(row, dict) and (row.get("name") or row.get("sceneName")) == pending.creation_name
+            and (scene_id := aqara_id(row.get("sceneId"))) is not None
+        }
         if len(ids) != 1:
             raise SceneNotificationError("notification_create_uncertain")
-        candidate = replace(pending, scene_id=next(iter(ids)), ownership="recovered", state="unvalidated")
-        return await self._adopt(candidate, candidate.scene_id, pending)
+        scene_id = next(iter(ids))
+        if any(
+            isinstance(row, dict) and row.get("sceneId") == scene_id
+            and row.get("positionId", pending.position_id) != pending.position_id for row in subject_rows
+        ):
+            raise SceneNotificationError("notification_scene_invalid")
+        candidate = replace(pending, scene_id=scene_id, ownership="recovered", state="unvalidated")
+        return await self._adopt(candidate, pending, position_rows=position_rows)
 
     async def _delete(self, record: SceneRecord, confirmation: str | None) -> dict:
         if record.ownership != "owned" or confirmation != record.scene_id:
             raise SceneNotificationError("notification_delete_denied")
         self._validated_at.pop(record.scene_id, None)
-        state, code = await self._detail(record)
+        state, code, checked_at = await self._detail(record, require_current_position=True)
         if code in _KNOWN_ABSENT:
             await self._update(record, None)
             return {"outcome": "confirmed_absent"}
+        if state == "invalid" and record.state not in {"invalid", "pending_delete"}:
+            await self._update(record, replace(record, state=state, last_validated=datetime.now(UTC).isoformat()))
         self._require_valid(state)
-        valid_through = monotonic() + VALIDATED_DISPATCH_SECONDS
-        reserved = replace(record, state="pending_delete")
-        await self._update(record, reserved)
+        valid_through = checked_at + VALIDATED_DISPATCH_SECONDS
 
         def guard() -> None:
             self._require_scope()
             if monotonic() >= valid_through:
                 raise SceneNotificationError("notification_scene_validation_expired")
 
+        guard()
+        reserved = replace(record, state="pending_delete")
+        await self._update(record, reserved)
         response = await self._write(
             self._api.delete_notification_scene, record.scene_id,
             guard=guard, uncertain="notification_delete_uncertain",
@@ -477,7 +520,7 @@ class SceneNotifications:
                     hub_id, position, sound, sound.fingerprint(hub_id), scene_id,
                     record.creation_name if record else None, "recovered" if record else "adopted", "unvalidated",
                 )
-                record = await self._adopt(candidate, scene_id, record)
+                record = await self._adopt(candidate, record)
             else:
                 raise SceneNotificationError("notification_manage_input")
             return {"scene": record.public_metadata()}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
@@ -28,6 +29,54 @@ POSITION = "fixture-room"
 BUILTIN = protocol.NotificationSound("builtin", 10, 10)
 CUSTOM = protocol.NotificationSound("custom", 101, 10)
 STATUS = child_devices_module.LEAK_STATUS
+CAPTURED_DETAIL = json.loads((Path(__file__).parent / "fixtures" / "aqara_m1s_scene_detail.json").read_text())
+
+
+class SceneDetailTests(unittest.TestCase):
+    def matches_capture(self, detail):
+        return BUILTIN.matches_detail(
+            detail, "lumi1.fixture", POSITION, "AL.fixture", creation_name="HA08 Test Doorbell",
+        )
+
+    def test_real_m1s_detail_accepts_metadata_and_omitted_position(self):
+        self.assertNotIn("positionId", CAPTURED_DETAIL["result"])
+        self.assertTrue(self.matches_capture(CAPTURED_DETAIL["result"]))
+
+    def test_real_detail_rejects_changed_scene_metadata_with_security_meaning(self):
+        replacements = {
+            "sceneId": "AL.unrelated", "name": "Copied marker", "positionId": "another-space",
+            "extension": {"type": "schedule"},
+        }
+        for key, value in replacements.items():
+            with self.subTest(field=key):
+                self.assertFalse(self.matches_capture({**CAPTURED_DETAIL["result"], key: value}))
+        no_id = dict(CAPTURED_DETAIL["result"])
+        no_id.pop("sceneId")
+        self.assertFalse(self.matches_capture(no_id))
+        self.assertFalse(self.matches_capture({**CAPTURED_DETAIL["result"], "positionId": None}))
+
+    def test_real_detail_rejects_changed_action_or_unrecognized_metadata(self):
+        replacements = {
+            "model": "lumi.gateway.aeu01", "actionName": {"action": "unexpected"},
+            "subjectId": "lumi1.other", "actionDefinitionId": "AD.customize_music",
+            "delayTime": "1", "delayTimeUnit": ["1"], "unknown": "unverified",
+        }
+        for key, value in replacements.items():
+            with self.subTest(field=key):
+                detail = deepcopy(CAPTURED_DETAIL["result"])
+                detail["action"][0][key] = value
+                self.assertFalse(self.matches_capture(detail))
+        detail = deepcopy(CAPTURED_DETAIL["result"])
+        detail["action"].append(deepcopy(detail["action"][0]))
+        self.assertFalse(self.matches_capture(detail))
+
+    def test_real_detail_rejects_changed_tone_volume_and_parameter_format(self):
+        for index, key, value in ((0, "value", "22"), (1, "value", "11"), (1, "paramUnit", "dB"),
+                                  (0, "paramType", "1"), (1, "paramId", "PD.musicIndex")):
+            with self.subTest(parameter=index, field=key):
+                detail = deepcopy(CAPTURED_DETAIL["result"])
+                detail["action"][0]["params"][index][key] = value
+                self.assertFalse(self.matches_capture(detail))
 
 
 class SceneAPI:
@@ -35,6 +84,7 @@ class SceneAPI:
 
     def __init__(self):
         self.rows = {}
+        self.positions = {}
         self.run_ids = []
         self.create_bodies = []
         self.authentication_health = "accepted"
@@ -44,29 +94,42 @@ class SceneAPI:
             "model": "lumi.gateway.acn004",
             "actions": [{"actionDefinitionId": BUILTIN.action_id}, {"actionDefinitionId": CUSTOM.action_id}],
         }]})
-        self.query_scenes_by_position = AsyncMock(side_effect=self.list_scenes)
-        self.query_scenes_by_subject = AsyncMock(side_effect=self.list_scenes)
+        self.query_scenes_by_position = AsyncMock(side_effect=self.list_position_scenes)
+        self.query_scenes_by_subject = AsyncMock(side_effect=self.list_subject_scenes)
         self.query_scene_detail = AsyncMock(side_effect=self.detail)
         self.create_notification_scene = AsyncMock(side_effect=self.create)
         self.run_notification_scene = AsyncMock(side_effect=self.run)
         self.delete_notification_scene = AsyncMock(side_effect=self.delete)
         self.res_write = AsyncMock(side_effect=AssertionError("Native notification attempted a resource write"))
 
-    def list_scenes(self, *args):
-        return {"code": 0, "result": {"data": [
-            {"sceneId": row["sceneId"], "name": row["name"]} for row in self.rows.values()
-        ]}}
+    def list_position_scenes(self, position, page, size):
+        # Synthetic membership evidence. The captured scene detail omits it.
+        rows = [
+            {"sceneId": scene_id, "name": result["name"], "positionId": position}
+            for scene_id, result in self.rows.items() if self.positions.get(scene_id) == position
+        ]
+        return {"code": 0, "result": {"data": rows[(page - 1) * size:page * size], "totalCount": len(rows)}}
+
+    def list_subject_scenes(self, hub_id):
+        rows = [
+            {"sceneId": scene_id, "name": result["name"]}
+            for scene_id, result in self.rows.items()
+            if any(action["subjectId"] == hub_id for action in result["action"])
+        ]
+        return {"code": 0, "result": rows}
 
     def detail(self, scene_id):
         if scene_id in self.rows:
-            return {"code": 0, "result": deepcopy(self.rows[scene_id])}
+            return {**CAPTURED_DETAIL, "result": deepcopy(self.rows[scene_id])}
         return {"code": 708, "message": "Unauthorized for this scene"}
 
     def create(self, position, name, action, *, before_send):
         before_send()
         self.create_bodies.append((position, name, action))
         scene_id = f"fixture-scene-{len(self.rows) + 1}"
-        self.rows[scene_id] = {"sceneId": scene_id, "name": name, "positionId": position, "action": [action], "localize": 1}
+        captured = CAPTURED_DETAIL["result"]
+        self.rows[scene_id] = {**captured, "sceneId": scene_id, "name": name, "action": [{**captured["action"][0], **action}]}
+        self.positions[scene_id] = position
         return {"code": 0, "result": {"sceneId": scene_id}}
 
     def run(self, scene_id, *, before_send):
@@ -77,6 +140,7 @@ class SceneAPI:
     def delete(self, scene_id, *, before_send):
         before_send()
         self.rows.pop(scene_id)
+        self.positions.pop(scene_id, None)
         return {"code": 0}
 
 
@@ -166,6 +230,7 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
             result = await self.engine.play(HUB, sound)
             self.assertEqual(result, {"outcome": "accepted_unconfirmed", "ringtone_id": sound.audio_id, "one_shot": True})
             self.time += notifications.RUN_INTERVAL_SECONDS
+        self.api.query_scenes_by_position.assert_not_awaited()
         self.api.res_write.assert_not_awaited()
         self.assertEqual(self.engine.diagnostics()["registry_size"], 2)
 
@@ -180,6 +245,28 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.play(HUB, BUILTIN)
         self.api.query_scene_detail.assert_awaited_once_with(prepared["scene_id"])
         self.api.create_notification_scene.assert_awaited_once()
+        self.api.query_scenes_by_position.assert_not_awaited()
+
+    async def test_explicit_prepare_revalidates_an_existing_invalid_owned_record(self):
+        created = await self.prepare()
+        record = self.registry.records()[0]
+        await self.registry.async_update(record, replace(record, state="invalid"), limit=8)
+        self.engine = await self.load_engine()
+        repaired = await self.prepare()
+        self.assertEqual((repaired["scene_id"], repaired["state"]), (created["scene_id"], "valid"))
+        self.api.create_notification_scene.assert_awaited_once()
+        self.api.query_scenes_by_position.assert_not_awaited()
+
+    async def test_explicit_create_receipt_position_mismatch_cannot_establish_ownership(self):
+        def create(*args, **kwargs):
+            response = self.api.create(*args, **kwargs)
+            response["result"]["positionId"] = "unexpected-room"
+            return response
+
+        self.api.create_notification_scene.side_effect = create
+        await self.assert_error("notification_create_uncertain", self.prepare())
+        self.assertEqual(self.registry.records()[0].ownership, "pending")
+        self.api.run_notification_scene.assert_not_awaited()
 
     async def test_dev4_grant_does_not_migrate_and_startup_is_read_only(self):
         self.entry.options["commissioned_actuators"][HUB]["capabilities"] = ["music_notification"]
@@ -240,6 +327,23 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.api.create_notification_scene.assert_awaited_once()
         self.api.delete_notification_scene.assert_not_awaited()
+
+    async def test_subject_list_and_matching_marker_cannot_recover_a_positionless_scene(self):
+        def create_then_timeout(*args, **kwargs):
+            self.api.create(*args, **kwargs)
+            self.api.positions.clear()
+            raise TimeoutError
+
+        self.api.create_notification_scene.side_effect = create_then_timeout
+        await self.assert_error("notification_create_uncertain", self.prepare())
+        await self.assert_error("notification_scene_unvalidated", self.prepare())
+        scene_id = next(iter(self.api.rows))
+        await self.assert_error("notification_scene_unvalidated", self.engine.manage(
+            HUB, "adopt", sound=BUILTIN, scene_id=scene_id,
+        ))
+        self.assertEqual(self.registry.records()[0].state, "pending_create")
+        self.api.create_notification_scene.assert_awaited_once()
+        self.api.run_notification_scene.assert_not_awaited()
 
     async def test_empty_lists_do_not_discard_ambiguous_creation(self):
         self.api.create_notification_scene.side_effect = TimeoutError
@@ -336,6 +440,54 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, {"outcome": "detached"})
         self.assertIn(scene_id, self.api.rows)
 
+    def add_positionless_scene(self):
+        detail = deepcopy(CAPTURED_DETAIL["result"])
+        detail["action"][0]["subjectId"] = HUB
+        scene_id = detail["sceneId"]
+        self.api.rows[scene_id] = detail
+        return scene_id
+
+    async def test_adopted_positionless_scene_checks_scoped_membership_again_before_run(self):
+        scene_id = self.add_positionless_scene()
+        self.api.positions[scene_id] = POSITION
+        adopted = await self.engine.manage(HUB, "adopt", sound=BUILTIN, scene_id=scene_id)
+        self.assertEqual(adopted["scene"]["ownership"], "adopted")
+        await self.engine.play(HUB, BUILTIN)
+        self.time += notifications.RUN_INTERVAL_SECONDS
+        self.api.positions[scene_id] = "another-space"
+        await self.assert_error("notification_scene_unvalidated", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.api.query_scenes_by_position.await_count, 3)
+        self.api.run_notification_scene.assert_awaited_once()
+
+    async def test_adoption_rejects_missing_and_conflicting_position_evidence(self):
+        scene_id = self.add_positionless_scene()
+        for rows, expected in (
+            ([], "notification_scene_unvalidated"),
+            ([{"sceneId": scene_id}], "notification_scene_unvalidated"),
+            ([{"sceneId": "AL.other", "positionId": POSITION}], "notification_scene_unvalidated"),
+            ([{"sceneId": scene_id, "positionId": "another-space"}], "notification_scene_invalid"),
+            ([{"sceneId": scene_id, "positionId": POSITION}, {"sceneId": scene_id, "positionId": "another-space"}],
+             "notification_scene_invalid"),
+        ):
+            with self.subTest(rows=rows):
+                self.api.query_scenes_by_position.side_effect = None
+                self.api.query_scenes_by_position.return_value = {"code": 0, "result": {"data": rows}}
+                await self.assert_error(expected, self.engine.manage(HUB, "adopt", sound=BUILTIN, scene_id=scene_id))
+                self.assertFalse(self.registry.records())
+        self.api.run_notification_scene.assert_not_awaited()
+
+    async def test_adoption_reads_position_membership_from_a_later_page(self):
+        scene_id = self.add_positionless_scene()
+        self.api.query_scenes_by_position.side_effect = [
+            {"code": 0, "result": {"data": [{"sceneId": "AL.other", "positionId": POSITION}], "totalCount": "2"}},
+            {"code": 0, "result": {"data": [{"sceneId": scene_id, "positionId": POSITION}], "totalCount": "2"}},
+        ]
+        result = await self.engine.manage(HUB, "adopt", sound=BUILTIN, scene_id=scene_id)
+        self.assertEqual(result["scene"]["scene_id"], scene_id)
+        self.assertEqual([call.args for call in self.api.query_scenes_by_position.await_args_list], [
+            (POSITION, 1, 50), (POSITION, 2, 50),
+        ])
+
     async def test_deleted_warm_scene_reports_visibility_and_is_not_recreated(self):
         scene_id = (await self.prepare())["scene_id"]
         del self.api.rows[scene_id]
@@ -358,6 +510,45 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"outcome": "deletion_accepted"})
         self.assertEqual(self.registry.records(), ())
         self.api.delete_notification_scene.assert_awaited_once()
+
+    async def test_owned_creation_receipt_cannot_authorize_deletion_without_current_position(self):
+        scene_id = (await self.prepare())["scene_id"]
+        self.api.query_scenes_by_position.side_effect = None
+        self.api.query_scenes_by_position.return_value = {"code": 0, "result": [{"sceneId": scene_id}]}
+        await self.assert_error("notification_scene_unvalidated", self.engine.manage(
+            HUB, "delete", scene_id=scene_id, confirmation=scene_id,
+        ))
+        self.api.delete_notification_scene.assert_not_awaited()
+        await self.engine.play(HUB, BUILTIN)
+        self.api.run_notification_scene.assert_awaited_once()
+        self.api.query_scenes_by_position.assert_awaited_once_with(POSITION, 1, 50)
+
+    async def test_position_lookup_does_not_extend_detail_validation_window_for_delete(self):
+        scene_id = (await self.prepare())["scene_id"]
+
+        def slow_position_lookup(*args):
+            self.time += notifications.VALIDATED_DISPATCH_SECONDS + 1
+            return self.api.list_position_scenes(*args)
+
+        self.api.query_scenes_by_position.side_effect = slow_position_lookup
+        await self.assert_error("notification_scene_validation_expired", self.engine.manage(
+            HUB, "delete", scene_id=scene_id, confirmation=scene_id,
+        ))
+        self.api.delete_notification_scene.assert_not_awaited()
+        self.assertEqual(self.registry.records()[0].state, "valid")
+
+    async def test_contradictory_position_found_at_delete_blocks_later_play(self):
+        scene_id = (await self.prepare())["scene_id"]
+        self.api.query_scenes_by_position.side_effect = None
+        self.api.query_scenes_by_position.return_value = {"code": 0, "result": [
+            {"sceneId": scene_id, "positionId": "another-space"},
+        ]}
+        await self.assert_error("notification_scene_invalid", self.engine.manage(
+            HUB, "delete", scene_id=scene_id, confirmation=scene_id,
+        ))
+        await self.assert_error("notification_scene_invalid", self.engine.play(HUB, BUILTIN))
+        self.api.delete_notification_scene.assert_not_awaited()
+        self.api.run_notification_scene.assert_not_awaited()
 
     async def test_ambiguous_delete_quarantines_playback(self):
         scene_id = (await self.prepare())["scene_id"]

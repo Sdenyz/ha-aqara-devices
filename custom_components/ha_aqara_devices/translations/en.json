@@ -57,8 +57,11 @@
         "notification_scene_unavailable": {
             "message": "Aqara could not provide the requested scene. It may have been removed or access may have changed."
         },
+        "notification_scene_unvalidated": {
+            "message": "Aqara did not independently confirm this scene in the selected position."
+        },
         "notification_scene_validation_expired": {
-            "message": "The scene validation expired before dispatch. Request a fresh notification."
+            "message": "The scene validation expired before dispatch. Start the operation again to revalidate the scene."
         },
         "notification_scene_rejected": {
             "message": "Aqara rejected the requested scene operation."

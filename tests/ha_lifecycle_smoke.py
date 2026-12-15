@@ -1,5 +1,6 @@
 """Exercise production setup and platform loading in an offline HA runtime."""
 import asyncio
+import json
 import logging
 from inspect import signature
 from pathlib import Path
@@ -83,11 +84,14 @@ async def main():
         loader.async_setup(hass)
         await async_from_config_dict({}, hass)
         scenes = {}
+        captured = json.loads((Path(__file__).parent / "fixtures" / "aqara_m1s_scene_detail.json").read_text())
 
         def create_scene(position, name, action, *, before_send):
             before_send()
-            scene_id = "fixture-scene"
-            scenes[scene_id] = {"sceneId": scene_id, "positionId": position, "name": name, "action": [action]}
+            assert position == "fixture-room"
+            detail = captured["result"]
+            scene_id = detail["sceneId"]
+            scenes[scene_id] = {**detail, "name": name, "action": [{**detail["action"][0], **action}]}
             return {"code": 0, "result": {"sceneId": scene_id}}
 
         def run_scene(scene_id, *, before_send):
@@ -108,7 +112,7 @@ async def main():
             query_positions=AsyncMock(return_value={"code": 0, "result": {"data": [{"positionId": "fixture-room"}]}}),
             query_action_catalog=AsyncMock(return_value={"code": 0, "result": [{"actionDefinitionId": "AD.lumi.gateway.music"}]}),
             create_notification_scene=AsyncMock(side_effect=create_scene),
-            query_scene_detail=AsyncMock(side_effect=lambda scene_id: {"code": 0, "result": scenes[scene_id]}),
+            query_scene_detail=AsyncMock(side_effect=lambda scene_id: {**captured, "result": scenes[scene_id]}),
             run_notification_scene=AsyncMock(side_effect=run_scene),
         )
         data = dict.fromkeys(("app_id", "app_key", "key_id", "access_token", "refresh_token", "bridge_token"), "synthetic")
