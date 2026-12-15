@@ -139,6 +139,7 @@ class AqaraBridgePushManager:
         self._connected_event = asyncio.Event()
         self._subscribed = False
         self._started = False
+        self._initial_connection_pending = True
         self._sse_connected: bool | None = None
         self._connected_since: datetime | None = None
         self._last_bridge_health_attempt: str | None = None
@@ -218,6 +219,8 @@ class AqaraBridgePushManager:
                 coordinator.update_interval = interval
         self._sse_connected = connected
         self._connected_since = datetime.now(UTC) if connected else None
+        if connected:
+            self._initial_connection_pending = False
         _LOGGER.info(
             "Aqara bridge SSE %s; polling fallback %s and %s child device(s) remain polled",
             "connected" if connected else "disconnected",
@@ -232,12 +235,17 @@ class AqaraBridgePushManager:
         if not self._subscriptions:
             _LOGGER.info("No active Aqara bridge subscriptions for enabled entities; skipping SSE startup")
             self._started = True
+            self._initial_connection_pending = False
             return
 
         self._set_sse_connected(False)
-        await self._api.ensure_valid_access_token()
-        await self._check_health()
-        await self._subscribe_all_resources()
+        try:
+            await self._api.ensure_valid_access_token()
+            await self._check_health()
+            await self._subscribe_all_resources()
+        except Exception:
+            self._initial_connection_pending = False
+            raise
 
         self._stop_event.clear()
         self._connected_event.clear()
@@ -258,6 +266,7 @@ class AqaraBridgePushManager:
         task = self._listen_task
         self._listen_task = None
         self._started = False
+        self._initial_connection_pending = False
         self._sse_connected = False
         if task is not None:
             task.cancel()
@@ -374,6 +383,7 @@ class AqaraBridgePushManager:
                 break
 
             # Re-enable polling before waiting for the SSE reconnect.
+            self._initial_connection_pending = False
             self._set_sse_connected(False)
             reconnecting = True
 
@@ -465,6 +475,11 @@ class AqaraBridgePushManager:
             "last_bridge_health_success": self._last_bridge_health_ok,
             "last_stream_event_received": self._last_stream_event,
         }
+
+    @property
+    def safety_connection_initializing(self) -> bool:
+        """Report the first connection attempt before success or failure."""
+        return self._initial_connection_pending
 
     @property
     def safety_connection_started(self) -> datetime | None:

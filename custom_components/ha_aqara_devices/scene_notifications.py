@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -40,6 +41,14 @@ _PAGE_SIZE = 50
 _MAX_PAGES = 4
 _KNOWN_ABSENT = {"716", "1202"}
 _CREATE_REJECTED = {"302", "303", "304", "305", "306"}
+_SAFETY_STATES = {
+    "notification_safety_initializing": "initializing",
+    "notification_safety_bridge_disconnected": "bridge_disconnected",
+    "notification_safety_unknown": "missing_reliable_leak_observation",
+    "notification_wet": "active_leak",
+    "notification_unresolved_leak": "unresolved_leak",
+    "notification_alarm_reported": "recent_native_alarm",
+}
 _MESSAGES = {
     "invalid_notification": "Select one catalog tone or configured recording and an integer volume from 0 to 100.",
     "invalid_notification_hub": "Select a China M1S hub loaded by Aqara Devices Extended.",
@@ -52,12 +61,15 @@ _MESSAGES = {
     "notification_rate_limited": "Aqara has rate-limited requests. Wait for its cooldown before trying again.",
     "notification_wet": "An associated Aqara leak sensor reports wet. The notification was blocked.",
     "notification_unresolved_leak": "An associated Aqara leak alarm is unresolved. The notification was blocked.",
-    "notification_safety_unknown": "Aqara leak monitoring is unavailable or lacks a reliable observation. The notification was blocked.",
+    "notification_safety_initializing": "Aqara Bridge is initializing. Wait for leak monitoring to become ready before sending a new notification.",
+    "notification_safety_bridge_disconnected": "Aqara Bridge is disconnected or unhealthy. The notification was blocked.",
+    "notification_safety_unknown": "Aqara Bridge is connected, but at least one leak sensor lacks a reliable observation. The notification was blocked.",
     "notification_safety_changed": "Aqara leak safety changed during this request. The notification was discarded.",
     "notification_alarm_reported": "The M1S recently reported active Alarm status. The notification was blocked.",
     "scene_registry_unavailable": "The notification scene registry could not be verified or saved for this Aqara account.",
     "notification_scene_limit": "The configured notification scene limit has been reached.",
-    "notification_scene_missing": "Prepare or explicitly adopt a scene for this tone and volume first.",
+    "notification_scene_missing": "No scene is registered for this tone at the selected volume. Use Manage M1S notification scenes to prepare or adopt this exact tone and volume.",
+    "notification_scene_already_registered": "This scene is already registered for this hub, tone and volume. Use Prepare to revalidate it.",
     "notification_scene_invalid": "The scene does not match one immediate Music action for this hub, position, tone and volume.",
     "notification_scene_unavailable": "Aqara could not provide the requested scene. It may have been removed or access may have changed.",
     "notification_scene_unvalidated": "Aqara did not independently confirm this scene in the selected position.",
@@ -168,7 +180,11 @@ class SceneNotifications:
                 raise SceneNotificationError("notification_unresolved_leak")
 
         connected_since = self._bridge.safety_connection_started
-        if connected_since is None or any(
+        if connected_since is None:
+            if self._bridge.safety_connection_initializing:
+                raise SceneNotificationError("notification_safety_initializing")
+            raise SceneNotificationError("notification_safety_bridge_disconnected")
+        if any(
             coordinator is None
             or not self._bridge.has_active_subscription(did, LEAK_STATUS)
             or not coordinator.observation_reliable(LEAK_STATUS, connected_since)
@@ -361,9 +377,7 @@ class SceneNotifications:
                     raise SceneNotificationError("notification_scene_rejected")
         except SceneNotificationError as error:
             self._last_outcome = error.key
-            if error.key.startswith("notification_safety_") or error.key in (
-                "notification_wet", "notification_unresolved_leak", "notification_alarm_reported",
-            ):
+            if error.key in _SAFETY_STATES or error.key == "notification_safety_changed":
                 self._safety_blocked += 1
             raise
         except asyncio.CancelledError:
@@ -512,6 +526,8 @@ class SceneNotifications:
                     record = await self._validate(record)
             elif operation == "adopt" and aqara_id(scene_id) is not None:
                 if record is not None and (record.state != "pending_create" or record.scene_id is not None):
+                    if record.scene_id == scene_id and record.state != "pending_delete":
+                        raise SceneNotificationError("notification_scene_already_registered")
                     raise SceneNotificationError("notification_manage_input")
                 if record is None and len(self._registry.records()) >= self._limit():
                     raise SceneNotificationError("notification_scene_limit")
@@ -527,6 +543,14 @@ class SceneNotifications:
 
     def diagnostics(self) -> dict:
         records = self._registry.records()
+        safety_states: Counter[str] = Counter()
+        for hub in self._hubs.values():
+            try:
+                self._safety(hub)
+            except SceneNotificationError as error:
+                safety_states[_SAFETY_STATES[error.key]] += 1
+            else:
+                safety_states["ready"] += 1
         return {
             "registry_available": self._registry.available,
             "registry_size": len(records),
@@ -534,6 +558,7 @@ class SceneNotifications:
             "last_scene_validation": max((row.last_validated for row in records if row.last_validated), default=None),
             "last_notification_outcome": self._last_outcome,
             "safety_blocked_notifications": self._safety_blocked,
+            "safety_states": dict(safety_states),
             "authentication_health": self._api.authentication_health,
         }
 

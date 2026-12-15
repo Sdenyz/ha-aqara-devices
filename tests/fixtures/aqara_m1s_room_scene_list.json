@@ -1,0 +1,17 @@
+{
+  "code": 0,
+  "requestId": "fixture-request",
+  "message": "Success",
+  "result": {
+    "data": [
+      {
+        "localizd": 1,
+        "positionId": "real2.fixture-room",
+        "sceneId": "AL.fixture-doorbell",
+        "name": "HA08 Test Room Doorbell",
+        "model": "app.scene.v1"
+      }
+    ],
+    "totalCount": 1
+  }
+}

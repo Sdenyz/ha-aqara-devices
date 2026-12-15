@@ -192,4 +192,4 @@ Task 003 review and test procedures are in [production readiness](docs/ha08-prod
 
 Task 004 and the dev.4 action and polling contract are documented in [HA08 dev.4](docs/ha08-task-004.md).
 
-Task 005 adds native Aqara scene notifications and bounded M1S night-light verification. See the [dev.5 action contract, installation and rollback](docs/ha08-task-005.md).
+Task 005 adds native Aqara scene notifications and bounded M1S night-light verification. See the [native scene action contract](docs/ha08-task-005.md) and the [dev.7 compatibility, upgrade and acceptance guide](docs/ha08-task-005-2.md).

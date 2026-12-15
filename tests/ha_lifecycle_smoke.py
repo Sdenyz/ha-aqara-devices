@@ -25,22 +25,33 @@ from custom_components.ha_aqara_devices import api as api_module
 from custom_components.ha_aqara_devices.observations import ObservationSource, ResourceObservation
 
 
+FIXTURES = Path(__file__).parent / "fixtures"
+HUB = "lumi1.fixture-hub"
+POSITION = "real2.fixture-room"
+
+
 def device(did, model, parent=None):
-    return {"did": did, "model": model, "deviceName": did, "positionId": "fixture-room", **({"parentDid": parent} if parent else {})}
+    return {"did": did, "model": model, "deviceName": did, "positionId": POSITION, **({"parentDid": parent} if parent else {})}
 
 
 DEVICES = [
-    device("fixture-hub", "lumi.gateway.acn004"),
-    *(device(f"fixture-leak-{i}", "lumi.sensor_wleak.aq1", "fixture-hub") for i in range(8)),
-    *(device(f"fixture-curtain-{i}", "lumi.curtain.acn04", "fixture-hub") for i in range(2)),
+    device(HUB, "lumi.gateway.acn004"),
+    *(device(f"fixture-leak-{i}", "lumi.sensor_wleak.aq1", HUB) for i in range(8)),
+    *(device(f"fixture-curtain-{i}", "lumi.curtain.acn04", HUB) for i in range(2)),
     device("fixture-lock", "aqara.lock.acn001"),
-    device("fixture-group", "app.group.curtain", "fixture-hub"),
+    device("fixture-group", "app.group.curtain", HUB),
 ]
 
 
 class Bridge:
+    def __init__(self):
+        self.connect = asyncio.Event()
+
     @asynccontextmanager
     async def get(self, url, **_kwargs):
+        if url.endswith("/events"):
+            await self.connect.wait()
+
         async def frames():
             yield b'event: heartbeat\n'
             yield b': keepalive\n'
@@ -83,12 +94,13 @@ async def main():
         hass.config.skip_pip = True
         loader.async_setup(hass)
         await async_from_config_dict({}, hass)
-        scenes = {}
-        captured = json.loads((Path(__file__).parent / "fixtures" / "aqara_m1s_scene_detail.json").read_text())
+        captured = json.loads((FIXTURES / "aqara_m1s_scene_detail.json").read_text())
+        custom = json.loads((FIXTURES / "aqara_m1s_custom_scene_detail.json").read_text())["result"]
+        scenes = {custom["sceneId"]: custom}
 
         def create_scene(position, name, action, *, before_send):
             before_send()
-            assert position == "fixture-room"
+            assert position == POSITION
             detail = captured["result"]
             scene_id = detail["sceneId"]
             scenes[scene_id] = {**detail, "name": name, "action": [{**detail["action"][0], **action}]}
@@ -109,20 +121,28 @@ async def main():
             subscribe_resources=AsyncMock(return_value={"code": 0}),
             unsubscribe_resources=AsyncMock(return_value={"code": 0}),
             res_write=AsyncMock(), last_request_ok=True, rate_limited=False, authentication_health="accepted",
-            query_positions=AsyncMock(return_value={"code": 0, "result": {"data": [{"positionId": "fixture-room"}]}}),
+            query_positions=AsyncMock(return_value={"code": 0, "result": {"data": [{"positionId": POSITION}]}}),
             query_action_catalog=AsyncMock(return_value={"code": 0, "result": [{"actionDefinitionId": "AD.lumi.gateway.music"}]}),
             create_notification_scene=AsyncMock(side_effect=create_scene),
             query_scene_detail=AsyncMock(side_effect=lambda scene_id: {**captured, "result": scenes[scene_id]}),
             run_notification_scene=AsyncMock(side_effect=run_scene),
+            delete_notification_scene=AsyncMock(),
         )
         data = dict.fromkeys(("app_id", "app_key", "key_id", "access_token", "refresh_token", "bridge_token"), "synthetic")
-        data.update(area="CN", bridge_url="http://bridge.invalid", open_id="fixture-account")
+        data.update(area="CN", app_id="fixture-app", bridge_url="http://bridge.invalid", open_id="fixture-account")
         fields = dict(version=1, minor_version=1, domain=integration.DOMAIN, title="Fixture",
                       data=data, options={}, source="user", unique_id="fixture-discovery",
                       discovery_keys={}, subentries_data=[])
         entry = ConfigEntry(**{key: value for key, value in fields.items() if key in signature(ConfigEntry).parameters})
+        legacy = (FIXTURES / "m1s_scene_registry_dev6.json").read_bytes()
+        legacy_document = json.loads(legacy)
+        scope = legacy_document["scope"]
+        legacy_path = Path(directory) / ".storage" / f"{integration.DOMAIN}.notification_scenes.{entry.entry_id}.{scope}"
+        legacy_path.parent.mkdir(exist_ok=True)
+        legacy_path.write_bytes(legacy)
+        bridge = Bridge()
         with patch.object(api_module, "AqaraApi", return_value=records), patch.object(
-            integration, "aiohttp_client", SimpleNamespace(async_get_clientsession=lambda _hass: Bridge())
+            integration, "aiohttp_client", SimpleNamespace(async_get_clientsession=lambda _hass: bridge)
         ):
             await hass.config_entries.async_add(entry)
             if entry.state is ConfigEntryState.NOT_LOADED:
@@ -138,13 +158,13 @@ async def main():
             leak_id = entries.async_get_entity_id("binary_sensor", integration.DOMAIN, "fixture-leak-0_child_3.1.85")
             alert_id = entries.async_get_entity_id("binary_sensor", integration.DOMAIN, "fixture-leak-0_child_3.1.85_unresolved")
             assert leak_id and alert_id
-            hub = by_did["fixture-hub"]
+            hub = by_did[HUB]
             leak = by_did["fixture-leak-0"]
             assert leak.via_device_id == hub.id
             lock = by_did["fixture-lock"]
             lock_ids = {row.unique_id for row in entity_registry.async_entries_for_device(entries, lock.id)}
             assert "fixture-lock_door_event" in lock_ids
-            assert entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play") is None
+            assert entries.async_get_entity_id("siren", integration.DOMAIN, f"{HUB}_ha08_alarm_play") is None
             assert hass.services.has_service(integration.DOMAIN, "play_notification")
             assert hass.services.has_service(integration.DOMAIN, "play_notification_direct")
             assert hass.services.has_service(integration.DOMAIN, "manage_notification_scene")
@@ -162,6 +182,11 @@ async def main():
             else:
                 raise AssertionError("Notification write was allowed without a grant")
             runtime = hass.data[integration.DOMAIN][entry.entry_id]
+            diagnostics = runtime["scene_notifications"].diagnostics()
+            assert diagnostics["registry_available"] and diagnostics["registry_size"] == 4
+            assert diagnostics["safety_states"] == {"initializing": 1}
+            assert legacy_path.read_bytes() == legacy
+            bridge.connect.set()
             await until(lambda: runtime["bridge_manager"].diagnostics()["sse_connected"])
             await until(lambda: len(records.get_resource_observations.await_args_list) >= 6)
             assert any(len(call.args[0]) == 2 for call in records.get_resource_observations.await_args_list)
@@ -175,13 +200,17 @@ async def main():
             ])
             await until(lambda: hass.states.is_state(alert_id, "on"))
 
-            hass.config_entries.async_update_entry(entry, options={"commissioned_actuators": {
-                "fixture-hub": {"model": "lumi.gateway.acn004", "capabilities": ["alarm_play", "scene_notification"]},
-            }, "scene_validation_seconds": 60})
+            hass.config_entries.async_update_entry(entry, options={
+                "commissioned_actuators": {
+                    HUB: {"model": "lumi.gateway.acn004", "capabilities": ["alarm_play", "scene_notification"]},
+                },
+                "custom_ringtones": {HUB: {"101": "Fixture recording"}},
+                "scene_validation_seconds": 60,
+            })
             assert await hass.config_entries.async_reload(entry.entry_id)
             await until(lambda: entry.state is ConfigEntryState.LOADED)
             await until(lambda: hass.states.is_state(alert_id, "on"))
-            assert entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play")
+            assert entries.async_get_entity_id("siren", integration.DOMAIN, f"{HUB}_ha08_alarm_play")
             runtime = hass.data[integration.DOMAIN][entry.entry_id]
             await until(lambda: runtime["bridge_manager"].safety_connection_started is not None)
             try:
@@ -201,18 +230,29 @@ async def main():
             await until(lambda: hass.states.is_state(alert_id, "off"))
             owner = await hass.auth.async_create_user("Fixture admin", group_ids=[GROUP_ID_ADMIN])
             context = Context(user_id=owner.id)
+            custom_notification = {"device_id": hub.id, "custom_ringtone": "101", "volume": 10}
+            prepared = await hass.services.async_call(
+                integration.DOMAIN, "manage_notification_scene", {**custom_notification, "operation": "prepare"},
+                blocking=True, return_response=True, context=context,
+            )
+            assert prepared["scene"]["ownership"] == "owned"
+            assert prepared["scene"]["state"] == "valid"
+            assert prepared["scene"]["scene_id"] == custom["sceneId"]
+            assert records.query_scene_detail.await_count == 1
+            records.create_notification_scene.assert_not_awaited()
+            records.delete_notification_scene.assert_not_awaited()
+            outcome = await hass.services.async_call(
+                integration.DOMAIN, "play_notification", custom_notification, blocking=True, return_response=True,
+            )
+            assert outcome["outcome"] == "accepted_unconfirmed"
+            assert records.query_scene_detail.await_count == 1
+            records.run_notification_scene.assert_awaited_once()
             prepared = await hass.services.async_call(
                 integration.DOMAIN, "manage_notification_scene", {**notification, "operation": "prepare"},
                 blocking=True, return_response=True, context=context,
             )
             assert prepared["scene"]["ownership"] == "owned"
-            assert records.query_scene_detail.await_count == 1
-            outcome = await hass.services.async_call(
-                integration.DOMAIN, "play_notification", notification, blocking=True, return_response=True,
-            )
-            assert outcome["outcome"] == "accepted_unconfirmed"
-            assert records.query_scene_detail.await_count == 1
-            records.run_notification_scene.assert_awaited_once()
+            assert records.query_scene_detail.await_count == 2
             runtime["bridge_manager"]._apply_events("batch", [
                 {"subjectId": "fixture-leak-0", "resourceId": "3.1.85", "value": 1,
                  "time": max(timestamp + 1, time.time_ns() // 1_000_000), "msgId": "fixture-leak-before-restart"},
@@ -222,7 +262,7 @@ async def main():
             hass.config_entries.async_update_entry(entry, options={})
             assert await hass.config_entries.async_reload(entry.entry_id)
             await until(lambda: entry.state is ConfigEntryState.LOADED)
-            siren_id = entries.async_get_entity_id("siren", integration.DOMAIN, "fixture-hub_ha08_alarm_play")
+            siren_id = entries.async_get_entity_id("siren", integration.DOMAIN, f"{HUB}_ha08_alarm_play")
             assert hass.states.get(siren_id) is None or hass.states.is_state(siren_id, "unavailable")
             assert await hass.config_entries.async_unload(entry.entry_id)
             assert entry.entry_id not in hass.data[integration.DOMAIN]
@@ -239,12 +279,22 @@ async def main():
             assert not restarted.states.is_state(leak_id, "on")
             restarted_runtime = restarted.data[integration.DOMAIN][entry.entry_id]
             assert restarted_runtime["usage"].summary()["today"]["bridge_unique_messages"] == 10
-            assert restarted_runtime["scene_notifications"].diagnostics()["registry_size"] == 1
+            assert restarted_runtime["scene_notifications"].diagnostics()["registry_size"] == 5
+            restored = await restarted.services.async_call(
+                integration.DOMAIN, "manage_notification_scene", {"device_id": hub.id, "operation": "list"},
+                blocking=True, return_response=True, context=context,
+            )
+            restored_scenes = {row["scene_id"]: row for row in restored["scenes"]}
+            assert restored_scenes[custom["sceneId"]]["state"] == "valid"
+            assert restored_scenes["AL.fixture-doorbell"]["ownership"] == "adopted"
+            assert restored_scenes["AL.fixture-pending-delete"]["state"] == "pending_delete"
+            assert legacy_document["records"][2] in json.loads(legacy_path.read_bytes())["records"]
             await restarted.async_stop(force=True)
             records.res_write.assert_not_awaited()
             records.create_notification_scene.assert_awaited_once()
             records.run_notification_scene.assert_awaited_once()
-        print(f"Home Assistant {__version__}: offline setup, 12 devices, native notification lifecycle, reload, unload and restart passed")
+            records.delete_notification_scene.assert_not_awaited()
+        print(f"Home Assistant {__version__}: offline setup, 12 devices, dev.6 registry upgrade, native notification lifecycle, reload, unload and restart passed")
 
 
 asyncio.run(main())

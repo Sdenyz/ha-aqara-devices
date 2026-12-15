@@ -127,6 +127,10 @@ class NotificationSound:
         if not isinstance(params, list) or len(params) != 2:
             return False
         expected = {param["paramId"]: param for param in self.action(hub_id)["params"]}
+        if self.kind == "custom":
+            # Aqara returns type 0 for custom volume in detail. Creation and
+            # the stored action fingerprint use the request's type 1.
+            expected["PD.vol"]["paramType"] = "0"
         for param in params:
             if not isinstance(param, dict) or param.keys() != _PARAM_FIELDS:
                 return False

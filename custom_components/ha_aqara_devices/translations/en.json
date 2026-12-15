@@ -33,8 +33,14 @@
         "notification_unresolved_leak": {
             "message": "An associated Aqara leak alarm is unresolved. The notification was blocked."
         },
+        "notification_safety_initializing": {
+            "message": "Aqara Bridge is initializing. Wait for leak monitoring to become ready before sending a new notification."
+        },
+        "notification_safety_bridge_disconnected": {
+            "message": "Aqara Bridge is disconnected or unhealthy. The notification was blocked."
+        },
         "notification_safety_unknown": {
-            "message": "Aqara leak monitoring is unavailable or lacks a reliable observation. The notification was blocked."
+            "message": "Aqara Bridge is connected, but at least one leak sensor lacks a reliable observation. The notification was blocked."
         },
         "notification_safety_changed": {
             "message": "Aqara leak safety changed during this request. The notification was discarded."
@@ -49,7 +55,10 @@
             "message": "The configured notification scene limit has been reached."
         },
         "notification_scene_missing": {
-            "message": "Prepare or explicitly adopt a scene for this tone and volume first."
+            "message": "No scene is registered for this tone at the selected volume. Use Manage M1S notification scenes to prepare or adopt this exact tone and volume."
+        },
+        "notification_scene_already_registered": {
+            "message": "This scene is already registered for this hub, tone and volume. Use Prepare to revalidate it."
         },
         "notification_scene_invalid": {
             "message": "The scene does not match one immediate Music action for this hub, position, tone and volume."
@@ -204,7 +213,7 @@
             },
             "actuator_capabilities": {
                 "title": "Actuator commissioning",
-                "description": "Use an isolated test device. Each option allows an unverified physical write on this device. Clear the option to revoke it.",
+                "description": "Native scene notifications use a separate permission for the supported China M1S. Test experimental direct-resource commands on an isolated device and enable each one separately. Clear an option to revoke its permission.",
                 "data": {
                     "capabilities": "Commissioned capabilities"
                 }
@@ -1024,8 +1033,8 @@
         },
         "actuator_capability": {
             "options": {
-                "scene_notification": "Enable native scene notifications",
-                "music_notification": "Commission experimental direct Music playback",
+                "scene_notification": "Enable native Aqara scene notifications",
+                "music_notification": "Experimental direct Music playback (isolated test device)",
                 "alarm_play": "Start Alarm playback",
                 "doorbell_play": "Start Doorbell playback",
                 "music_play": "Start Music playback",

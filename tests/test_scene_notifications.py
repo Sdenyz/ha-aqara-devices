@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from test_g410_events import (
     actuators_module,
     child_devices_module,
+    diagnostics_module,
     leaks_module,
     light_coordinator,
     monitored_module,
@@ -23,13 +24,16 @@ from test_g410_events import (
     scene_registry_module as registry_module,
 )
 
-HUB = "fixture-m1s"
+HUB = "lumi1.fixture-hub"
 LEAK = "fixture-leak"
-POSITION = "fixture-room"
+POSITION = "real2.fixture-room"
 BUILTIN = protocol.NotificationSound("builtin", 10, 10)
 CUSTOM = protocol.NotificationSound("custom", 101, 10)
 STATUS = child_devices_module.LEAK_STATUS
-CAPTURED_DETAIL = json.loads((Path(__file__).parent / "fixtures" / "aqara_m1s_scene_detail.json").read_text())
+FIXTURES = Path(__file__).parent / "fixtures"
+CAPTURED_DETAIL = json.loads((FIXTURES / "aqara_m1s_scene_detail.json").read_text())
+CAPTURED_CUSTOM = json.loads((FIXTURES / "aqara_m1s_custom_scene_detail.json").read_text())
+CAPTURED_ROOM_LIST = json.loads((FIXTURES / "aqara_m1s_room_scene_list.json").read_text())
 
 
 class SceneDetailTests(unittest.TestCase):
@@ -77,6 +81,36 @@ class SceneDetailTests(unittest.TestCase):
                 detail = deepcopy(CAPTURED_DETAIL["result"])
                 detail["action"][0]["params"][index][key] = value
                 self.assertFalse(self.matches_capture(detail))
+
+    def test_builtin_volume_rejects_the_custom_detail_type(self):
+        detail = deepcopy(CAPTURED_DETAIL["result"])
+        detail["action"][0]["params"][1]["paramType"] = "0"
+        self.assertFalse(self.matches_capture(detail))
+
+    def matches_custom_capture(self, detail):
+        return CUSTOM.matches_detail(
+            detail, HUB, POSITION, "AL.fixture-custom", creation_name="HA08 M1S fixture-marker",
+        )
+
+    def test_captured_custom_detail_reads_type_zero_and_still_creates_with_type_one(self):
+        self.assertTrue(self.matches_custom_capture(CAPTURED_CUSTOM["result"]))
+        self.assertEqual(CUSTOM.action(HUB)["params"][1]["paramType"], "1")
+
+    def test_custom_detail_rejects_other_volume_types_and_invalid_parameters(self):
+        for index, key, value in (
+            (1, "paramType", "1"), (1, "paramType", "2"), (1, "paramType", False),
+            (1, "paramUnit", ""), (1, "value", "11"), (0, "paramType", "1"),
+            (0, "paramId", "PD.musicIndex"), (0, "value", "102"),
+        ):
+            with self.subTest(parameter=index, field=key, value=value):
+                detail = deepcopy(CAPTURED_CUSTOM["result"])
+                detail["action"][0]["params"][index][key] = value
+                self.assertFalse(self.matches_custom_capture(detail))
+        for key, value in (("delayTime", "1"), ("subjectId", "lumi1.other"), ("model", "lumi.gateway.aeu01")):
+            with self.subTest(action_field=key):
+                detail = deepcopy(CAPTURED_CUSTOM["result"])
+                detail["action"][0][key] = value
+                self.assertFalse(self.matches_custom_capture(detail))
 
 
 class SceneAPI:
@@ -127,8 +161,12 @@ class SceneAPI:
         before_send()
         self.create_bodies.append((position, name, action))
         scene_id = f"fixture-scene-{len(self.rows) + 1}"
-        captured = CAPTURED_DETAIL["result"]
-        self.rows[scene_id] = {**captured, "sceneId": scene_id, "name": name, "action": [{**captured["action"][0], **action}]}
+        custom = action["actionDefinitionId"] == "AD.customize_music"
+        captured = (CAPTURED_CUSTOM if custom else CAPTURED_DETAIL)["result"]
+        reported = {**captured["action"][0], **deepcopy(action)}
+        if custom:
+            reported["params"][1]["paramType"] = "0"
+        self.rows[scene_id] = {**captured, "sceneId": scene_id, "name": name, "action": [reported]}
         self.positions[scene_id] = position
         return {"code": 0, "result": {"sceneId": scene_id}}
 
@@ -170,8 +208,11 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
             self.api, {"did": HUB, "model": "lumi.gateway.acn004", "positionId": POSITION},
             self.entry, light_coordinator(self.api, HUB),
         )
-        self.bridge = SimpleNamespace(safety_connection_started=datetime.now(UTC) - timedelta(seconds=1),
-                                      has_active_subscription=Mock(return_value=True))
+        self.bridge = SimpleNamespace(
+            safety_connection_started=datetime.now(UTC) - timedelta(seconds=1),
+            safety_connection_initializing=False,
+            has_active_subscription=Mock(return_value=True),
+        )
         self.report_dry()
         self.engine = await self.load_engine()
 
@@ -206,6 +247,75 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(notifications.SceneNotificationError) as raised:
             await coroutine
         self.assertEqual(raised.exception.translation_key, key)
+
+    def mock_captured_room_scene(self):
+        row = CAPTURED_ROOM_LIST["result"]["data"][0]
+        detail = deepcopy(CAPTURED_DETAIL["result"])
+        detail.update(sceneId=row["sceneId"], name=row["name"])
+        detail["action"][0]["subjectId"] = HUB
+        self.api.rows[row["sceneId"]] = detail
+        self.api.query_scenes_by_position.side_effect = None
+        self.api.query_scenes_by_position.return_value = deepcopy(CAPTURED_ROOM_LIST)
+        return row["sceneId"]
+
+    async def test_adopt_captured_room_scene_and_distinguish_duplicate_from_collision(self):
+        scene_id = self.mock_captured_room_scene()
+        adopted = await self.engine.manage(HUB, "adopt", sound=BUILTIN, scene_id=scene_id)
+        self.assertEqual(adopted["scene"]["ownership"], "adopted")
+        self.api.query_scenes_by_position.assert_awaited_once_with(POSITION, 1, 50)
+        stored = self.path.read_bytes()
+        await self.assert_error("notification_scene_already_registered", self.engine.manage(
+            HUB, "adopt", sound=BUILTIN, scene_id=scene_id,
+        ))
+        await self.assert_error("notification_manage_input", self.engine.manage(
+            HUB, "adopt", sound=BUILTIN, scene_id="AL.other-scene",
+        ))
+        self.assertEqual(self.path.read_bytes(), stored)
+        self.api.query_scene_detail.assert_awaited_once_with(scene_id)
+        self.api.create_notification_scene.assert_not_awaited()
+
+    async def test_dev6_registry_repairs_custom_in_place_and_preserves_all_other_records(self):
+        old_registry = (FIXTURES / "m1s_scene_registry_dev6.json").read_bytes()
+        self.path.write_bytes(old_registry)
+        original = json.loads(old_registry)
+        self.engine = await self.load_engine()
+        self.assertTrue(self.registry.available)
+        self.assertEqual(self.path.read_bytes(), old_registry)
+        self.assertEqual(self.engine.diagnostics()["unresolved_mutations"], 2)
+
+        builtin_id = self.mock_captured_room_scene()
+        custom_detail = deepcopy(CAPTURED_CUSTOM["result"])
+        custom_id = custom_detail["sceneId"]
+        self.api.rows[custom_id] = custom_detail
+        await self.assert_error("notification_scene_invalid", self.engine.play(HUB, CUSTOM))
+        repaired = await self.prepare(CUSTOM)
+        self.assertEqual((repaired["scene_id"], repaired["ownership"], repaired["state"]), (custom_id, "owned", "valid"))
+        saved = json.loads(self.path.read_bytes())
+        expected = original["records"][1]
+        expected.update(state="valid", last_validated=repaired["last_validated"])
+        self.assertEqual(saved, original)
+
+        await self.engine.async_stop()
+        self.engine = await self.load_engine()
+        self.assertEqual(len(self.registry.records()), 4)
+        self.assertEqual(self.registry.get((HUB, POSITION, CUSTOM)).fingerprint, expected["fingerprint"])
+        self.assertEqual(self.engine.diagnostics()["unresolved_mutations"], 2)
+        await self.engine.play(HUB, CUSTOM)
+        self.time += notifications.RUN_INTERVAL_SECONDS
+        await self.engine.play(HUB, BUILTIN)
+        self.assertEqual(self.api.run_ids, [custom_id, builtin_id])
+        self.api.create_notification_scene.assert_not_awaited()
+        self.api.delete_notification_scene.assert_not_awaited()
+        self.api.res_write.assert_not_awaited()
+
+    async def test_unprepared_volume_requires_an_exact_scene(self):
+        await self.prepare()
+        self.api.create_notification_scene.reset_mock()
+        await self.assert_error("notification_scene_missing", self.engine.play(
+            HUB, protocol.NotificationSound("builtin", 10, 11),
+        ))
+        self.api.create_notification_scene.assert_not_awaited()
+        self.api.run_notification_scene.assert_not_awaited()
 
     async def test_prepares_both_wire_profiles_and_durable_intent_before_create(self):
         def create(*args, **kwargs):
@@ -576,17 +686,47 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         await self.prepare()
         self.live(True, offset=-1)
         await self.assert_error("notification_wet", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"active_leak": 1})
         self.coordinator._observations.clear()
         self.coordinator._watermarks.clear()
         await self.assert_error("notification_unresolved_leak", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"unresolved_leak": 1})
         self.live(False, offset=1)
         self.coordinator.last_update_success = False
         await self.assert_error("notification_safety_unknown", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"missing_reliable_leak_observation": 1})
         self.coordinator.last_update_success = True
         self.bridge.safety_connection_started = None
-        await self.assert_error("notification_safety_unknown", self.engine.play(HUB, BUILTIN))
+        await self.assert_error("notification_safety_bridge_disconnected", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"bridge_disconnected": 1})
         self.assertEqual(self.engine.diagnostics()["safety_blocked_notifications"], 4)
         self.api.run_notification_scene.assert_not_awaited()
+
+    async def test_startup_alarm_and_ready_diagnostics_are_redacted_and_fail_closed(self):
+        await self.prepare()
+        self.bridge.safety_connection_started = None
+        self.bridge.safety_connection_initializing = True
+        await self.assert_error("notification_safety_initializing", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"initializing": 1})
+
+        self.bridge.safety_connection_initializing = False
+        self.bridge.safety_connection_started = datetime.now(UTC)
+        await self.assert_error("notification_safety_unknown", self.engine.play(HUB, BUILTIN))
+        self.report_dry()
+        alarm_time = int(datetime.now(UTC).timestamp() * 1000)
+        self.assertTrue(self.hub.coordinator.record_push(notifications.ALARM_STATUS, 1, alarm_time, "fixture-alarm"))
+        await self.assert_error("notification_alarm_reported", self.engine.play(HUB, BUILTIN))
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"recent_native_alarm": 1})
+        self.api.run_notification_scene.assert_not_awaited()
+
+        self.hub.coordinator.record_push(notifications.ALARM_STATUS, 0, alarm_time + 1, "fixture-alarm-dismissed")
+        self.entry.entry_id = "fixture-entry"
+        hass = SimpleNamespace(data={notifications.DOMAIN: {self.entry.entry_id: {"scene_notifications": self.engine}}})
+        diagnostics = await diagnostics_module.async_get_config_entry_diagnostics(hass, self.entry)
+        self.assertEqual(diagnostics["scene_notifications"]["safety_states"], {"ready": 1})
+        self.assertNotIn("fixture", json.dumps(diagnostics))
+        await self.engine.play(HUB, BUILTIN)
+        self.api.run_notification_scene.assert_awaited_once()
 
     async def test_partial_poll_and_reconnect_require_a_reliable_moisture_read(self):
         await self.prepare()
