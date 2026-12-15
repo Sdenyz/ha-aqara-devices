@@ -76,7 +76,29 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         return self.async_show_menu(step_id="init", menu_options=[
             "account_bridge", "go2rtc", "camera_streams", "actuators", "grouped_polling", "custom_ringtones",
+            "notification_scenes",
         ])
+
+    async def async_step_notification_scenes(self, user_input: dict[str, Any] | None = None):
+        from .notification_scenes import (
+            CONF_SCENE_CACHE_LIMIT, CONF_SCENE_VALIDATION_SECONDS, DEFAULT_SCENE_LIMIT, DEFAULT_VALIDATION_SECONDS,
+            MAX_SCENE_LIMIT, MAX_VALIDATION_SECONDS, scene_option,
+        )
+
+        options = dict(self.config_entry.options)
+        fields = (
+            (CONF_SCENE_CACHE_LIMIT, DEFAULT_SCENE_LIMIT, 1, MAX_SCENE_LIMIT),
+            (CONF_SCENE_VALIDATION_SECONDS, DEFAULT_VALIDATION_SECONDS, 0, MAX_VALIDATION_SECONDS),
+        )
+        schema = vol.Schema({
+            vol.Required(key, default=scene_option(options, key, default, minimum, maximum)):
+                vol.All(int, vol.Range(min=minimum, max=maximum))
+            for key, default, minimum, maximum in fields
+        })
+        if user_input is not None:
+            options.update(schema(user_input))
+            return await self._async_finish_options(options)
+        return self.async_show_form(step_id="notification_scenes", data_schema=schema)
 
     async def async_step_grouped_polling(self, user_input: dict[str, Any] | None = None):
         from .polling import CONF_GROUPED_POLLING, POLLING_RANGES, polling_options
@@ -194,7 +216,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             data_schema=vol.Schema({
                 vol.Required("capabilities", default=selected): SelectSelector(
                     SelectSelectorConfig(
-                        options=[{"value": value, "label": label} for value, label in choices.items()],
+                        options=list(choices),
+                        translation_key="actuator_capability",
                         multiple=True,
                     )
                 ),

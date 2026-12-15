@@ -133,12 +133,14 @@ class AqaraBridgePushManager:
         }
         self._child_state: dict[str, dict[str, Any]] = {did: {} for did in self._child_devices}
         self._subscriptions = self._normalize_subscriptions(subscriptions)
+        self._active_subscription_pairs: set[tuple[str, str]] = set()
         self._listen_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._connected_event = asyncio.Event()
         self._subscribed = False
         self._started = False
         self._sse_connected: bool | None = None
+        self._connected_since: datetime | None = None
         self._last_bridge_health_attempt: str | None = None
         self._last_bridge_health_ok: str | None = None
         self._bridge_health_ok: bool | None = None
@@ -215,6 +217,7 @@ class AqaraBridgePushManager:
             if did in self._child_polling_dids and not getattr(coordinator, "independent_polling", False):
                 coordinator.update_interval = interval
         self._sse_connected = connected
+        self._connected_since = datetime.now(UTC) if connected else None
         _LOGGER.info(
             "Aqara bridge SSE %s; polling fallback %s and %s child device(s) remain polled",
             "connected" if connected else "disconnected",
@@ -299,6 +302,19 @@ class AqaraBridgePushManager:
         response = await self._api.subscribe_resources(self._subscriptions)
         if str(response.get("code")) != "0":
             raise RuntimeError("Failed to subscribe Aqara bridge resources")
+        requested = {
+            (subscription["subjectId"], resource_id)
+            for subscription in self._subscriptions for resource_id in subscription["resourceIds"]
+        }
+        result = response.get("result")
+        rows = result if isinstance(result, list) else result.get("data") if isinstance(result, dict) else None
+        rejected = {
+            (row.get("subjectId"), row.get("resourceId"))
+            for row in rows if isinstance(row, dict) and isinstance(row.get("subjectId"), str)
+            and (row.get("resourceId") is None or isinstance(row.get("resourceId"), str))
+            and str(row.get("statusCode", row.get("code", 0))) not in {"0", "", "None"}
+        } if isinstance(rows, list) else set()
+        self._active_subscription_pairs = {pair for pair in requested if pair not in rejected and (pair[0], None) not in rejected}
         self._subscribed = True
         _LOGGER.info(
             "Subscribed Aqara bridge resources for %s device(s), %s resource(s)",
@@ -449,6 +465,15 @@ class AqaraBridgePushManager:
             "last_bridge_health_success": self._last_bridge_health_ok,
             "last_stream_event_received": self._last_stream_event,
         }
+
+    @property
+    def safety_connection_started(self) -> datetime | None:
+        if self._sse_connected and self._bridge_health_ok:
+            return self._connected_since
+        return None
+
+    def has_active_subscription(self, subject_id: str, resource_id: str) -> bool:
+        return self._subscribed and (subject_id, resource_id) in self._active_subscription_pairs
 
     def _apply_events(self, payload_type: str, events: list[Any]) -> None:
         if payload_type == "batch" and (usage := getattr(self, "_usage", None)) is not None:

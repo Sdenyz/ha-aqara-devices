@@ -1,4 +1,4 @@
-"""Explicit HA actions for one-shot Music and read-only scene discovery."""
+"""Public HA actions for native notifications, commissioning and scene management."""
 
 from __future__ import annotations
 
@@ -9,18 +9,33 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 
 from .const import A100_PRO_MODEL, DOMAIN, M1S_CN_MODEL
+from .notification_scenes import aqara_id
+from .scene_notifications import SceneNotificationError
 from .scenes import read_scene_metadata
 
 PLAY_NOTIFICATION = "play_notification"
+PLAY_NOTIFICATION_DIRECT = "play_notification_direct"
+MANAGE_NOTIFICATION_SCENE = "manage_notification_scene"
 DISCOVER_SCENES = "discover_scenes"
 _DEVICE_ID = vol.Required("device_id")
+_SOUND_FIELDS = {
+    vol.Exclusive("ringtone", "selection"): vol.Any(int, str),
+    vol.Exclusive("custom_ringtone", "selection"): vol.Any(int, str),
+}
 
 PLAY_SCHEMA = vol.Schema({
     _DEVICE_ID: cv.string,
-    vol.Exclusive("ringtone", "selection"): vol.Any(int, str),
-    vol.Exclusive("custom_ringtone", "selection"): vol.Any(int, str),
+    **_SOUND_FIELDS,
     vol.Required("volume"): vol.Any(int, float, str),
     vol.Optional("isolated_manual_check", default=False): cv.boolean,
+})
+MANAGE_SCHEMA = vol.Schema({
+    _DEVICE_ID: cv.string,
+    vol.Required("operation"): vol.In(("list", "prepare", "adopt", "delete", "detach")),
+    **_SOUND_FIELDS,
+    vol.Optional("volume"): vol.Any(int, float, str),
+    vol.Optional("scene_id"): vol.All(cv.string, vol.Length(min=1, max=128)),
+    vol.Optional("confirmation"): vol.All(cv.string, vol.Length(min=1, max=128)),
 })
 SCENE_SCHEMA = vol.Schema({
     _DEVICE_ID: cv.string,
@@ -54,17 +69,33 @@ async def _require_admin(hass: HomeAssistant, call: ServiceCall) -> None:
     user_id = call.context.user_id
     user = await hass.auth.async_get_user(user_id) if user_id is not None else None
     if user is None or not user.is_admin:
-        raise HomeAssistantError("This Aqara action requires a Home Assistant administrator")
+        raise SceneNotificationError("notification_admin")
+
+
+def _resolve_hub(hass: HomeAssistant, device_id: str):
+    try:
+        return _resolve_device(hass, device_id, {M1S_CN_MODEL})
+    except HomeAssistantError:
+        raise SceneNotificationError("invalid_notification_hub") from None
 
 
 def register_actions(hass: HomeAssistant) -> None:
     async def play_notification(call: ServiceCall) -> dict:
+        if call.data["isolated_manual_check"]:
+            raise SceneNotificationError("notification_legacy_option")
+        entry, did = _resolve_hub(hass, call.data["device_id"])
+        engine = entry.get("scene_notifications")
+        if engine is None:
+            raise SceneNotificationError("scene_registry_unavailable")
+        return await engine.play(did, engine.parse_sound(did, call.data))
+
+    async def play_notification_direct(call: ServiceCall) -> dict:
         isolated_check = call.data["isolated_manual_check"]
         if isolated_check:
             await _require_admin(hass, call)
             if call.context.parent_id is not None:
                 raise HomeAssistantError("Isolated commissioning requires a direct manual action")
-        entry, did = _resolve_device(hass, call.data["device_id"], {M1S_CN_MODEL})
+        entry, did = _resolve_hub(hass, call.data["device_id"])
         actuator = entry["actuators"].get(did)
         if actuator is None:
             raise HomeAssistantError("The selected M1S notification controller is unavailable")
@@ -75,6 +106,28 @@ def register_actions(hass: HomeAssistant) -> None:
             isolated_check=isolated_check,
         )
 
+    async def manage_notification_scene(call: ServiceCall) -> dict:
+        await _require_admin(hass, call)
+        entry, did = _resolve_hub(hass, call.data["device_id"])
+        engine = entry.get("scene_notifications")
+        if engine is None:
+            raise SceneNotificationError("scene_registry_unavailable")
+        operation = call.data["operation"]
+        scene_id = call.data.get("scene_id")
+        confirmation = call.data.get("confirmation")
+        sound = None
+        if operation in {"prepare", "adopt"}:
+            if confirmation is not None or (operation == "prepare" and scene_id is not None) or (
+                operation == "adopt" and aqara_id(scene_id) is None
+            ):
+                raise SceneNotificationError("notification_manage_input")
+            sound = engine.parse_sound(did, call.data)
+        elif any(field in call.data for field in ("ringtone", "custom_ringtone", "volume")) or (
+            operation == "list" and (scene_id is not None or confirmation is not None)
+        ):
+            raise SceneNotificationError("notification_manage_input")
+        return await engine.manage(did, operation, sound=sound, scene_id=scene_id, confirmation=confirmation)
+
     async def discover_scenes(call: ServiceCall) -> dict:
         await _require_admin(hass, call)
         entry, did = _resolve_device(hass, call.data["device_id"], {M1S_CN_MODEL, A100_PRO_MODEL})
@@ -82,6 +135,14 @@ def register_actions(hass: HomeAssistant) -> None:
 
     hass.services.async_register(
         DOMAIN, PLAY_NOTIFICATION, play_notification, schema=PLAY_SCHEMA, supports_response=SupportsResponse.OPTIONAL
+    )
+    hass.services.async_register(
+        DOMAIN, PLAY_NOTIFICATION_DIRECT, play_notification_direct, schema=PLAY_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN, MANAGE_NOTIFICATION_SCENE, manage_notification_scene, schema=MANAGE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
         DOMAIN, DISCOVER_SCENES, discover_scenes, schema=SCENE_SCHEMA, supports_response=SupportsResponse.ONLY

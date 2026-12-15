@@ -260,3 +260,69 @@ class ResourceApiTests(unittest.IsolatedAsyncioTestCase):
             post.assert_called_once()
         with patch.object(api_module.time, "monotonic", return_value=191):
             self.assertEqual(await api.query_resource_info("model"), {"code": 0})
+
+    async def test_scene_provider_envelopes_and_mutation_guard(self):
+        action = {"subjectId": "fixture-hub", "actionDefinitionId": "AD.lumi.gateway.music", "params": [
+            {"paramId": "PD.musicIndex", "paramType": "0", "paramUnit": "", "value": "10"},
+            {"paramId": "PD.vol", "paramType": "1", "paramUnit": "%", "value": "10"},
+        ]}
+        session = _Session([{"code": 0}] * 8)
+        api = self.api(session)
+        guard = Mock()
+        await api.query_positions(1, 50)
+        await api.query_position_detail("fixture-position")
+        await api.query_action_catalog("lumi.gateway.acn004")
+        await api.query_scenes_by_position("fixture-position", 1, 50)
+        await api.create_notification_scene("fixture-position", "Fixture scene", action, before_send=guard)
+        await api.query_scene_detail("fixture-scene")
+        await api.run_notification_scene("fixture-scene", before_send=guard)
+        await api.delete_notification_scene("fixture-scene", before_send=guard)
+        self.assertEqual([call["data"] for call in session.requests], [
+            {"intent": "query.position.info", "data": {"pageNum": 1, "pageSize": 50}},
+            {"intent": "query.position.detail", "data": {"positionIds": ["fixture-position"]}},
+            {"intent": "query.ifttt.action", "data": {"models": ["lumi.gateway.acn004"]}},
+            {"intent": "query.scene.listByPositionId", "data": {"positionId": "fixture-position", "pageNum": 1, "pageSize": 50}},
+            {"intent": "config.scene.create", "data": {"name": "Fixture scene", "positionId": "fixture-position", "action": [action]}},
+            {"intent": "query.scene.detail", "data": {"sceneId": "fixture-scene"}},
+            {"intent": "config.scene.run", "data": {"sceneId": "fixture-scene"}},
+            {"intent": "config.scene.delete", "data": {"sceneId": "fixture-scene"}},
+        ])
+        self.assertEqual(guard.call_count, 3)
+
+    async def test_scene_execution_retries_only_explicit_108_and_accounts_by_intent(self):
+        session = _Session([{"code": 108}, {"code": 0, "result": {"accessToken": "fixture-new-token"}}, {"code": 0}])
+        api = self.api(session)
+        api._usage = api_module.UsageCounters(Mock())
+        guard = Mock()
+        self.assertEqual(await api.run_notification_scene("fixture-scene", before_send=guard), {"code": 0})
+        self.assertEqual([request["data"]["intent"] for request in session.requests], [
+            "config.scene.run", "config.auth.refreshToken", "config.scene.run",
+        ])
+        self.assertEqual(guard.call_count, 2)
+        self.assertEqual(api.access_token, "fixture-new-token")
+        self.assertEqual(api.authentication_health, "accepted")
+        ledger = api._usage.diagnostics()
+        scene_calls = ledger["daily"][ledger["day"]]["by_intent"]["config.scene.run"]
+        self.assertEqual(scene_calls["http_attempted"], 2)
+        self.assertEqual(scene_calls["http_succeeded"], 1)
+
+    async def test_scene_retry_guard_rechecks_after_refresh_and_counts_only_sent_http(self):
+        session = _Session([{"code": 108}, {"code": 0, "result": {"accessToken": "fixture-new-token"}}])
+        api = self.api(session)
+        api._usage = api_module.UsageCounters(Mock())
+        guard = Mock(side_effect=[None, ValueError("Fixture safety guard")])
+        with self.assertRaisesRegex(ValueError, "safety guard"):
+            await api.run_notification_scene("fixture-scene", before_send=guard)
+        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(api._usage.summary()["today"]["http_attempted"], 2)
+
+    async def test_scene_timeout_and_nonexpiry_auth_error_never_replay(self):
+        session = _Session([{"code": 403}])
+        api = self.api(session)
+        with self.assertRaises(api_module.AqaraAuthError):
+            await api.run_notification_scene("fixture-scene", before_send=Mock())
+        self.assertEqual(len(session.requests), 1)
+        with patch.object(session, "post", side_effect=TimeoutError) as post:
+            with self.assertRaises(TimeoutError):
+                await api.run_notification_scene("fixture-scene", before_send=Mock())
+            post.assert_called_once()

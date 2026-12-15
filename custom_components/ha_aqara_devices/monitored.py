@@ -39,6 +39,8 @@ class MonitoredCoordinator(DataUpdateCoordinator):
         self._observations: dict[str, ResourceObservation] = {}
         self._seen_push_reports: dict[tuple[str, int | None, bytes], None] = {}
         self._watermarks: dict[str, int] = {}
+        self._last_poll_missing: dict[str, datetime] = {}
+        self._last_poll_agreement: dict[str, tuple[ResourceObservation, datetime]] = {}
         self.last_push_received: str | None = None
         self.last_cloud_attempt: str | None = None
         self.last_cloud_failure: str | None = None
@@ -48,6 +50,18 @@ class MonitoredCoordinator(DataUpdateCoordinator):
 
     def latest_observation(self, resource_id: str) -> ResourceObservation | None:
         return self._observations.get(resource_id)
+
+    def observation_reliable(self, resource_id: str, since: datetime) -> bool:
+        """Require an accepted sample within this connection and after any missed read."""
+        observation = self.latest_observation(resource_id)
+        if observation is None or observation.timestamp_ms is None or not self.last_update_success:
+            return False
+        proof = observation.received_at
+        agreement = self._last_poll_agreement.get(resource_id)
+        if agreement is not None and agreement[0] is observation:
+            proof = max(proof, agreement[1])
+        missing = self._last_poll_missing.get(resource_id)
+        return proof >= since and (missing is None or proof > missing)
 
     def _ordered(self, observation: ResourceObservation) -> bool:
         resource_id = observation.resource_id
@@ -117,15 +131,21 @@ class MonitoredCoordinator(DataUpdateCoordinator):
     ) -> dict[str, Any]:
         values = self.data.copy() if self.data is not None else {}
         usable = 0
+        received = datetime.now(UTC)
         for resource_id in requested:
             observation = observations.get(resource_id)
-            if observation is None or observation.resource_id != resource_id:
-                continue
-            decoded = self._decode(observation)
+            decoded = self._decode(observation) if observation is not None and observation.resource_id == resource_id else None
             if decoded is None:
+                self._last_poll_missing[resource_id] = received
                 continue
             usable += 1
             if not self._ordered(observation):
+                current = self.latest_observation(resource_id)
+                if current is not None and observation.timestamp_ms is not None and (
+                    current.timestamp_ms == observation.timestamp_ms and self._decode(current) == decoded
+                ):
+                    self._last_poll_agreement[resource_id] = (current, observation.received_at)
+                    self._last_poll_missing.pop(resource_id, None)
                 continue
             if self._push_revisions.get(resource_id) is not before.get(resource_id):
                 push_time = self._observations[resource_id].timestamp_ms
@@ -140,6 +160,7 @@ class MonitoredCoordinator(DataUpdateCoordinator):
                     continue
             values[self._specs[resource_id].get("state_key", resource_id)] = decoded
             self._remember(observation)
+            self._last_poll_missing.pop(resource_id, None)
 
         self.last_poll_coverage = (usable, len(requested))
         if not usable:
@@ -151,6 +172,20 @@ class MonitoredCoordinator(DataUpdateCoordinator):
     def _failed_poll(self) -> None:
         self.last_cloud_read_ok = False
         self.last_cloud_failure = datetime.now(UTC).isoformat()
+
+    def publish_command_observations(self, observations: dict[str, ResourceObservation]) -> None:
+        """Merge a confirmed command read using the same per-resource watermarks."""
+        values = self.data.copy() if self.data is not None else {}
+        changed = False
+        for resource_id, observation in observations.items():
+            if observation is self.latest_observation(resource_id) or not self._ordered(observation):
+                continue
+            if (decoded := self._decode(observation)) is not None:
+                values[self._specs[resource_id].get("state_key", resource_id)] = decoded
+                self._remember(observation)
+                changed = True
+        if changed:
+            self.async_set_updated_data(values)
 
     def apply_poll(
         self, requested: tuple[str, ...], observations: dict[str, ResourceObservation],

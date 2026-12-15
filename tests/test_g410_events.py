@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import asyncio
+from datetime import UTC, datetime, timedelta
 from enum import IntFlag
 import json
 from pathlib import Path
@@ -97,6 +98,13 @@ class _Coordinator:
         self.refresh_requests += 1
 
 
+class _HomeAssistantError(RuntimeError):
+    def __init__(self, *args, translation_domain=None, translation_key=None):
+        super().__init__(*args)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
+
+
 
 def _import_test_modules():
     stubs = {}
@@ -111,7 +119,7 @@ def _import_test_modules():
     package = stub(PACKAGE)
     package.__path__ = [str(ROOT / "custom_components" / "ha_aqara_devices")]
 
-    stub("aiohttp", ClientSession=object, ClientTimeout=object)
+    stub("aiohttp", ClientSession=object, ClientTimeout=object, ClientError=type("ClientError", (Exception,), {}))
     stub("homeassistant")
     stub("homeassistant.components")
     stub(
@@ -132,7 +140,7 @@ def _import_test_modules():
          ATTR_DURATION="duration", ATTR_VOLUME_LEVEL="volume_level", ATTR_TONE="tone")
     stub("homeassistant.components.light", LightEntity=_Entity, ColorMode=_EnumLike,
          ATTR_BRIGHTNESS="brightness", ATTR_RGB_COLOR="rgb_color")
-    stub("homeassistant.exceptions", HomeAssistantError=RuntimeError, ConfigEntryAuthFailed=RuntimeError)
+    stub("homeassistant.exceptions", HomeAssistantError=_HomeAssistantError, ConfigEntryAuthFailed=RuntimeError)
     stub("homeassistant.config_entries", ConfigEntry=object)
     stub(
         "homeassistant.const",
@@ -161,6 +169,7 @@ def _import_test_modules():
 
     stub(
         f"{PACKAGE}.api", AqaraApi=object, AqaraAuthError=AqaraAuthError,
+        AqaraRateLimitError=type("AqaraRateLimitError", (RuntimeError,), {}),
         ResourceQueryRejected=type("ResourceQueryRejected", (RuntimeError,), {}),
     )
     stub(
@@ -196,6 +205,9 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.siren"),
             importlib.import_module(f"{PACKAGE}.diagnostics"),
             importlib.import_module(f"{PACKAGE}.leaks"),
+            importlib.import_module(f"{PACKAGE}.scene_notifications"),
+            importlib.import_module(f"{PACKAGE}.scene_registry"),
+            importlib.import_module(f"{PACKAGE}.notification_scenes"),
         )
     return modules
 
@@ -222,6 +234,9 @@ def _import_test_modules():
     siren_module,
     diagnostics_module,
     leaks_module,
+    scene_notifications_module,
+    scene_registry_module,
+    notification_scenes_module,
 ) = _import_test_modules()
 
 
@@ -973,15 +988,38 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def light_coordinator(api, did="fixture-hub"):
+    device = {"did": did, "model": "lumi.gateway.acn004"}
+    specs = child_devices_module.build_child_entity_specs([device], {})
+    return monitored_module.MonitoredCoordinator(
+        None, None, "light", api, did, list(actuators_module.LIGHT_BOUNDS), specs,
+    )
+
+
+def light_rows(values, *, did="fixture-hub", age=0, timestamp=None):
+    received = datetime.now(UTC)
+    if timestamp is None:
+        timestamp = int((received - timedelta(seconds=age)).timestamp() * 1000)
+    return {did: {
+        rid: observations_module.ResourceObservation(did, rid, value, timestamp, received, observations_module.ObservationSource.POLL)
+        for rid, value in values.items()
+    }}
+
+
+async def accept_light_write(_payload, *, retry_on_auth, before_send):
+    before_send()
+    return {"code": 0}
+
+
 class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
     async def test_m1s_light_uses_reported_state_and_checks_write_readback(self):
         did = "fixture-hub"
-        coordinator = _Coordinator()
-        coordinator.data = {light_module.STATUS: "0", light_module.BRIGHTNESS: 42}
         api = SimpleNamespace(
-            res_write=AsyncMock(return_value={"code": 0}),
-            get_resource_values=AsyncMock(),
+            res_write=AsyncMock(side_effect=accept_light_write),
+            get_resource_observations=AsyncMock(),
         )
+        coordinator = light_coordinator(api)
+        coordinator.data = {light_module.STATUS: "0", light_module.BRIGHTNESS: 42}
         light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
             api, {"did": did, "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
         ))
@@ -991,16 +1029,20 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
 
         argb = (50 << 24) | (1 << 16) | (2 << 8) | 255
         values = {light_module.STATUS: 1, light_module.BRIGHTNESS: 50, light_module.ARGB: argb}
-        api.get_resource_values.side_effect = [{light_module.STATUS: 0}, values]
+        replies = iter(({light_module.STATUS: 0}, values))
+        api.get_resource_observations.side_effect = lambda requested: light_rows(next(replies), age=1 if api.get_resource_observations.await_count == 1 else 0)
         await light.async_turn_on(brightness=128, rgb_color=(1, 2, 255))
-        api.res_write.assert_awaited_once_with({"subjectId": did, "data": values}, retry_on_auth=False)
+        api.res_write.assert_awaited_once()
+        self.assertEqual(api.res_write.await_args.args, ({"subjectId": did, "data": values},))
+        self.assertFalse(api.res_write.await_args.kwargs["retry_on_auth"])
         self.assertTrue(light.is_on)
         self.assertEqual(light.rgb_color, (1, 2, 255))
         self.assertEqual(light.brightness, 128)
 
-        api.get_resource_values.side_effect = [{light_module.STATUS: 1}, {}]
-        with self.assertRaisesRegex(RuntimeError, "not confirmed"):
-            await light.async_turn_off()
+        api.get_resource_observations.side_effect = [light_rows({light_module.STATUS: 1}), {}, {}, {}]
+        with patch.object(actuators_module, "LIGHT_VERIFY_DELAYS", (0, 0, 0)):
+            with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+                await light.async_turn_off()
         self.assertTrue(light.is_on)
 
     async def test_m1s_light_preserves_smart_mode_and_validates_rgb(self):
@@ -1023,12 +1065,12 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
         api.res_write.assert_not_awaited()
 
     async def test_m1s_light_does_not_retry_partial_or_uncertain_commands(self):
-        coordinator = _Coordinator()
-        coordinator.data = {light_module.STATUS: 0}
         api = SimpleNamespace(
             res_write=AsyncMock(),
-            get_resource_values=AsyncMock(return_value={light_module.STATUS: 0}),
+            get_resource_observations=AsyncMock(return_value=light_rows({light_module.STATUS: 0})),
         )
+        coordinator = light_coordinator(api)
+        coordinator.data = {light_module.STATUS: 0}
         light = light_module.AqaraM1SNightLight(actuators_module.AqaraActuator(
             api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator
         ))
@@ -1044,6 +1086,94 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
             await light.async_turn_on()
         api.res_write.assert_awaited_once()
         self.assertFalse(light.is_on)
+
+    async def test_m1s_light_confirmed_by_delayed_readback_without_repeating_write(self):
+        status = light_module.STATUS
+        rgb = light_module.ARGB
+        brightness = light_module.BRIGHTNESS
+        desired = {status: 1, brightness: 25, rgb: (25 << 24) | 0x345678}
+        replies = iter(({status: 0}, {status: 0}, {status: 1, brightness: 25}, {rgb: 0x345678}))
+        api = SimpleNamespace(res_write=AsyncMock(side_effect=accept_light_write))
+        api.get_resource_observations = AsyncMock(side_effect=lambda requested: light_rows(
+            next(replies), age=1 if api.get_resource_observations.await_count <= 2 else 0,
+        ))
+        coordinator = light_coordinator(api)
+        actuator = actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator,
+        )
+        with patch.object(actuators_module, "LIGHT_VERIFY_DELAYS", (0, 0, 0)):
+            await actuator.set_light(desired)
+        self.assertEqual(actuator.command_outcome, "confirmed_readback")
+        self.assertEqual(coordinator.data[brightness], 25)
+        self.assertEqual(coordinator.data[rgb] & 0xFFFFFF, 0x345678)
+        self.assertEqual(api.get_resource_observations.await_count, 4)
+        api.res_write.assert_awaited_once()
+
+    async def test_m1s_light_ordered_push_during_stale_poll_confirms_same_tick_transition(self):
+        status = light_module.STATUS
+        timestamp = int(datetime.now(UTC).timestamp() * 1000)
+        baseline = light_rows({status: 0}, timestamp=timestamp)
+        api = SimpleNamespace(res_write=AsyncMock(side_effect=accept_light_write))
+        coordinator = light_coordinator(api)
+        coordinator.record_push(status, 0, timestamp, "fixture-light-off")
+
+        async def read(_request):
+            if api.get_resource_observations.await_count == 2:
+                coordinator.record_push(status, 1, timestamp, "fixture-light-on")
+                coordinator.async_set_updated_data({status: 1})
+            return baseline
+
+        api.get_resource_observations = AsyncMock(side_effect=read)
+        actuator = actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator,
+        )
+        await actuator.set_light({status: 1})
+        self.assertEqual(actuator.command_outcome, "confirmed_push")
+        coordinator.apply_poll((status,), baseline["fixture-hub"], coordinator.begin_poll())
+        self.assertEqual(coordinator.data[status], 1)
+        self.assertEqual(api.get_resource_observations.await_count, 2)
+        api.res_write.assert_awaited_once()
+
+    async def test_m1s_light_equal_timestamp_cloud_conflict_cannot_confirm(self):
+        status = light_module.STATUS
+        timestamp = int(datetime.now(UTC).timestamp() * 1000)
+        api = SimpleNamespace(res_write=AsyncMock(side_effect=accept_light_write))
+        api.get_resource_observations = AsyncMock(side_effect=lambda requested: light_rows(
+            {status: int(api.get_resource_observations.await_count > 1)}, timestamp=timestamp,
+        ))
+        coordinator = light_coordinator(api)
+        coordinator.record_push(status, 0, timestamp, "fixture-reported-off")
+        actuator = actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator,
+        )
+        with patch.object(actuators_module, "LIGHT_VERIFY_DELAYS", (0, 0, 0)):
+            with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+                await actuator.set_light({status: 1})
+        self.assertEqual(actuator.command_outcome, "accepted_unconfirmed")
+        self.assertEqual(coordinator.latest_observation(status).value, 0)
+        api.res_write.assert_awaited_once()
+
+    async def test_m1s_light_idempotent_confirmation_and_smart_mode_race(self):
+        status = light_module.STATUS
+        api = SimpleNamespace(res_write=AsyncMock(side_effect=accept_light_write),
+                              get_resource_observations=AsyncMock(return_value=light_rows({status: 0}, age=1)))
+        coordinator = light_coordinator(api)
+        actuator = actuators_module.AqaraActuator(
+            api, {"did": "fixture-hub", "model": "lumi.gateway.acn004"}, SimpleNamespace(options={}), coordinator,
+        )
+        await actuator.set_light({status: 0})
+        self.assertEqual(actuator.command_outcome, "confirmed_existing")
+        api.res_write.assert_not_awaited()
+
+        async def activate_smart_mode(_payload, **kwargs):
+            coordinator.record_push(status, 3, int(datetime.now(UTC).timestamp() * 1000), "fixture-smart-mode")
+            kwargs["before_send"]()
+            raise AssertionError("A write would hit Smart mode")
+
+        api.res_write.side_effect = activate_smart_mode
+        with self.assertRaisesRegex(RuntimeError, "controlled by Aqara"):
+            await actuator.set_light({status: 1})
+        self.assertEqual(actuator.command_outcome, "blocked")
 
     def test_curtain_reports_position_and_obstacle_without_commands(self):
         coordinator = _Coordinator()
@@ -1061,6 +1191,16 @@ class ExtendedDeviceEntityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ExtendedPushTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scene_safety_does_not_credit_an_explicitly_rejected_leak_subscription(self):
+        manager = _manager(_Coordinator())
+        manager._subscriptions = [{"subjectId": "fixture-leak", "resourceIds": ["3.1.85", "8.0.2008"]}]
+        manager._api = SimpleNamespace(subscribe_resources=AsyncMock(return_value={"code": 0, "result": [
+            {"subjectId": "fixture-leak", "resourceId": "3.1.85", "statusCode": 302},
+        ]}))
+        await manager._subscribe_all_resources()
+        self.assertFalse(manager.has_active_subscription("fixture-leak", "3.1.85"))
+        self.assertTrue(manager.has_active_subscription("fixture-leak", "8.0.2008"))
+
     async def test_bad_json_does_not_drop_connection(self):
         manager = _manager(_Coordinator())
         await manager._dispatch_sse_event("batch", ["{"])
@@ -1474,19 +1614,22 @@ class ProductionReliabilityTests(unittest.IsolatedAsyncioTestCase):
         sent_light = asyncio.Event()
         release_light = asyncio.Event()
         status = actuators_module.LIGHT_STATUS
+        controller.coordinator = light_coordinator(api, controller.did)
 
         async def read(_did, resources):
-            if tuple(resources) == (status,):
-                return {status: int(release_light.is_set())}
             return {"14.1.85": 0, "14.1.1000": 5, "14.1.113": 1, "14.1.111": 0, "14.2.111": 0, "14.3.111": 0}
 
-        async def write(payload, **_kwargs):
+        async def write(payload, **kwargs):
             if status in payload["data"]:
+                kwargs["before_send"]()
                 sent_light.set()
                 await release_light.wait()
             return {"code": 0}
 
         api.get_resource_values.side_effect = read
+        api.get_resource_observations = AsyncMock(side_effect=lambda requested: light_rows(
+            {status: int(release_light.is_set())}, did=controller.did, age=0 if release_light.is_set() else 1,
+        ))
         api.res_write.side_effect = write
         light = asyncio.create_task(controller.set_light({status: 1}))
         await sent_light.wait()

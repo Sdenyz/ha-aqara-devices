@@ -15,9 +15,14 @@ class LeakJournal:
             and type(record.get("watermark")) is int and record["watermark"] >= 0
         }
         self._dirty = False
+        self._wet_revisions: dict[str, int] = {}
 
     def unresolved(self, did: str) -> bool:
         return self._records.get(did, {}).get("wet") is True
+
+    def wet_revision(self, did: str) -> int:
+        """Detect a wet occurrence even if a live dry report has already followed it."""
+        return self._wet_revisions.get(did, 0)
 
     def observe(self, did: str, value: int, timestamp: int | None = None) -> bool:
         """Reject dry observations that cannot resolve an existing alarm."""
@@ -40,6 +45,8 @@ class LeakJournal:
             "wet": value == 1,
             "watermark": max(watermark, timestamp if trusted else now),
         }
+        if value == 1:
+            self._wet_revisions[did] = self.wet_revision(did) + 1
         self._dirty = True
         self._store.async_delay_save(self._snapshot, 1)
         return True

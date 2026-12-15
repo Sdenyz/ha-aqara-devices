@@ -1,4 +1,102 @@
 {
+    "exceptions": {
+        "invalid_notification": {
+            "message": "Select one catalog tone or configured recording and an integer volume from 0 to 100."
+        },
+        "invalid_notification_hub": {
+            "message": "Select a China M1S hub loaded by Aqara Devices Extended."
+        },
+        "notification_admin": {
+            "message": "This Aqara action requires a Home Assistant administrator."
+        },
+        "notification_disabled": {
+            "message": "Native M1S scene notifications are disabled for this hub. Enable the separate scene grant."
+        },
+        "notification_legacy_option": {
+            "message": "The isolated manual check belongs to the experimental direct Music action."
+        },
+        "notification_busy": {
+            "message": "The M1S already has a command in progress. This notification was discarded."
+        },
+        "notification_throttled": {
+            "message": "The M1S notification rate limit is active. This notification was discarded."
+        },
+        "notification_auth": {
+            "message": "Aqara rejected scene authentication. Check the integration's authorization."
+        },
+        "notification_rate_limited": {
+            "message": "Aqara has rate-limited requests. Wait for its cooldown before trying again."
+        },
+        "notification_wet": {
+            "message": "An associated Aqara leak sensor reports wet. The notification was blocked."
+        },
+        "notification_unresolved_leak": {
+            "message": "An associated Aqara leak alarm is unresolved. The notification was blocked."
+        },
+        "notification_safety_unknown": {
+            "message": "Aqara leak monitoring is unavailable or lacks a reliable observation. The notification was blocked."
+        },
+        "notification_safety_changed": {
+            "message": "Aqara leak safety changed during this request. The notification was discarded."
+        },
+        "notification_alarm_reported": {
+            "message": "The M1S recently reported active Alarm status. The notification was blocked."
+        },
+        "scene_registry_unavailable": {
+            "message": "The notification scene registry could not be verified or saved for this Aqara account."
+        },
+        "notification_scene_limit": {
+            "message": "The configured notification scene limit has been reached."
+        },
+        "notification_scene_missing": {
+            "message": "Prepare or explicitly adopt a scene for this tone and volume first."
+        },
+        "notification_scene_invalid": {
+            "message": "The scene does not match one immediate Music action for this hub, position, tone and volume."
+        },
+        "notification_scene_unavailable": {
+            "message": "Aqara could not provide the requested scene. It may have been removed or access may have changed."
+        },
+        "notification_scene_validation_expired": {
+            "message": "The scene validation expired before dispatch. Request a fresh notification."
+        },
+        "notification_scene_rejected": {
+            "message": "Aqara rejected the requested scene operation."
+        },
+        "notification_position_unknown": {
+            "message": "Aqara did not confirm the position assigned to this hub."
+        },
+        "notification_catalog_missing": {
+            "message": "Aqara did not advertise the requested Music action for this M1S model."
+        },
+        "notification_create_uncertain": {
+            "message": "Scene creation is unresolved. Reconcile it before creating another scene for this definition."
+        },
+        "notification_run_uncertain": {
+            "message": "Aqara's execution outcome is unknown. Check the hub before repeating the notification."
+        },
+        "notification_delete_uncertain": {
+            "message": "Aqara's deletion outcome is unknown. Reconcile the registered scene before retrying."
+        },
+        "notification_manage_input": {
+            "message": "Select a supported management operation and supply its matching scene or sound fields."
+        },
+        "notification_delete_denied": {
+            "message": "Deletion requires a scene created by this integration and confirmation of its exact scene ID."
+        },
+        "notification_detach_denied": {
+            "message": "Detaching requires an adopted or recovered scene and confirmation of its exact scene ID."
+        },
+        "night_light_prerequisites": {
+            "message": "Aqara night light prerequisites could not be read."
+        },
+        "night_light_mode_unknown": {
+            "message": "M1S night light mode is unknown or controlled by Aqara."
+        },
+        "night_light_unconfirmed": {
+            "message": "M1S night light command was not confirmed by telemetry."
+        }
+    },
     "config": {
         "step": {
             "user": {
@@ -42,6 +140,14 @@
             "no_actuators": "No supported Aqara actuator was discovered."
         },
         "step": {
+            "notification_scenes": {
+                "title": "M1S notification scenes",
+                "description": "The limit applies to this account's registry. Set the interval to zero for validation on every run.",
+                "data": {
+                    "scene_cache_limit": "Maximum registered scenes",
+                    "scene_validation_seconds": "Owned scene validation lifetime (seconds)"
+                }
+            },
             "grouped_polling": {
                 "title": "Grouped polling",
                 "description": "Local request sizes and reconciliation intervals. Defaults keep the five-minute leak sensor cadence.",
@@ -71,6 +177,7 @@
                 "title": "Aqara Devices",
                 "description": "Choose which Aqara settings you want to update.",
                 "menu_options": {
+                    "notification_scenes": "M1S notification scenes",
                     "grouped_polling": "Grouped polling",
                     "custom_ringtones": "Installed M1S ringtones",
                     "account_bridge": "Account and bridge",
@@ -332,13 +439,13 @@
         "name": "Reported model"
       },
       "alarm_playback": {
-        "name": "Alarm playback status"
+        "name": "Last reported Alarm status (may latch)"
       },
       "doorbell_playback": {
         "name": "Doorbell playback status"
       },
       "music_playback": {
-        "name": "Music playback status"
+        "name": "Last reported Music status (may latch)"
       },
       "wifi_signal": {
         "name": "Wi-Fi signal strength"
@@ -809,13 +916,46 @@
         }
     },
     "services": {
-        "play_notification": {
-            "name": "Play M1S notification",
-            "description": "Prepare one-shot Music playback and report cloud acceptance.",
+        "manage_notification_scene": {
+            "name": "Manage M1S notification scenes",
+            "description": "As an administrator, list, prepare, adopt or remove notification scene registrations.",
             "fields": {
                 "device_id": {
                     "name": "Hub",
-                    "description": "Select a commissioned China M1S."
+                    "description": "Select a China M1S hub."
+                },
+                "ringtone": {
+                    "name": "Built-in ringtone",
+                    "description": "Choose a tone or specify a custom ringtone below."
+                },
+                "custom_ringtone": {
+                    "name": "Custom ringtone",
+                    "description": "Configured slot number or local alias."
+                },
+                "volume": {
+                    "name": "Playback volume",
+                    "description": "Required for preparing or adopting a scene."
+                },
+                "operation": {
+                    "name": "Operation"
+                },
+                "scene_id": {
+                    "name": "Aqara scene ID",
+                    "description": "Required for adoption, deletion or detachment."
+                },
+                "confirmation": {
+                    "name": "Confirm removal",
+                    "description": "Enter the exact scene ID again."
+                }
+            }
+        },
+        "play_notification_direct": {
+            "name": "Test direct M1S Music playback",
+            "description": "Experimental one-shot resource writes using the separate direct Music grant on an isolated hub.",
+            "fields": {
+                "device_id": {
+                    "name": "Hub",
+                    "description": "Select a China M1S hub."
                 },
                 "ringtone": {
                     "name": "Built-in ringtone",
@@ -834,6 +974,27 @@
                 }
             }
         },
+        "play_notification": {
+            "name": "Play M1S notification",
+            "description": "Run a prepared one-shot Aqara Music scene on an enabled China M1S. Aqara reports command acceptance.",
+            "fields": {
+                "device_id": {
+                    "name": "Hub",
+                    "description": "Select a China M1S hub."
+                },
+                "ringtone": {
+                    "name": "Built-in ringtone",
+                    "description": "Choose a tone or specify a custom ringtone below."
+                },
+                "custom_ringtone": {
+                    "name": "Custom ringtone",
+                    "description": "Configured slot number or local alias."
+                },
+                "volume": {
+                    "name": "Playback volume"
+                }
+            }
+        },
         "discover_scenes": {
             "name": "Discover Aqara scenes",
             "description": "Read the subject's visible scene metadata.",
@@ -849,6 +1010,38 @@
         }
     },
     "selector": {
+        "m1s_scene_operation": {
+            "options": {
+                "list": "List registrations",
+                "prepare": "Prepare or reconcile a scene",
+                "adopt": "Adopt an existing scene",
+                "delete": "Delete an integration-owned scene",
+                "detach": "Detach an adopted or recovered scene"
+            }
+        },
+        "actuator_capability": {
+            "options": {
+                "scene_notification": "Enable native scene notifications",
+                "music_notification": "Commission experimental direct Music playback",
+                "alarm_play": "Start Alarm playback",
+                "doorbell_play": "Start Doorbell playback",
+                "music_play": "Start Music playback",
+                "alarm_tone": "Set Alarm tone",
+                "alarm_volume": "Set Alarm volume",
+                "alarm_duration": "Set Alarm duration",
+                "doorbell_tone": "Set Doorbell tone",
+                "doorbell_volume": "Set Doorbell volume",
+                "doorbell_duration": "Set Doorbell duration",
+                "music_tone": "Set Music tone",
+                "music_volume": "Set Music volume",
+                "music_duration": "Set Music duration",
+                "cover_open": "Open curtain",
+                "cover_close": "Close curtain",
+                "cover_stop": "Stop curtain",
+                "cover_position": "Set curtain position",
+                "curtain_speed": "Set curtain speed"
+            }
+        },
         "m1s_builtin_ringtone": {
             "options": {
                 "0": "Police siren 1",

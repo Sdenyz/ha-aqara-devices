@@ -82,6 +82,10 @@ class AqaraAuthError(RuntimeError):
     """Raised when Aqara credentials are missing, expired, or rejected."""
 
 
+class AqaraRateLimitError(RuntimeError):
+    """The provider has rejected a request or its cooldown is still active."""
+
+
 class ResourceQueryRejected(RuntimeError):
     """An explicit non-success resource query response."""
 
@@ -133,6 +137,7 @@ class AqaraApi:
         self._refresh_lock = asyncio.Lock()
         self._request_slots = asyncio.Semaphore(4)
         self.last_request_ok: bool | None = None
+        self._last_auth_ok: bool | None = None
 
     @property
     def access_token(self) -> str | None:
@@ -170,6 +175,7 @@ class AqaraApi:
         self._access_token = access_token
         self._refresh_token = refresh_token
         self._open_id = open_id
+        self._last_auth_ok = None
         if expires_at is not None:
             self._expires_at = float(expires_at)
         elif expires_in is None:
@@ -188,6 +194,14 @@ class AqaraApi:
         if self._expires_at is None:
             return False
         return time.time() >= (self._expires_at - margin_seconds)
+
+    @property
+    def authentication_health(self) -> str:
+        if self._last_auth_ok is False:
+            return "rejected"
+        if self.token_expiring_soon():
+            return "refresh_due"
+        return "accepted" if self._last_auth_ok else "unverified"
 
     def _sign(self, headers: dict[str, str]) -> str:
         sign_parts: list[str] = []
@@ -233,7 +247,7 @@ class AqaraApi:
         if not isinstance(data, dict):
             return False
         code = str(data.get("code", ""))
-        if code == "708":
+        if code in {"0", "708", "716", "1202"}:
             # Scene visibility/deletion errors are not token-expiry signals.
             return False
         if code in {"108", "401", "403", "1005", "1006", "1008", "1013"}:
@@ -264,13 +278,20 @@ class AqaraApi:
         *,
         authenticated: bool,
         retry_on_auth: bool = True,
+        retry_expired_only: bool = False,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:
-        if time.monotonic() < self._rate_limited_until:
-            raise RuntimeError("Aqara API rate-limit cooldown is active")
+        if self.rate_limited:
+            raise AqaraRateLimitError("Aqara API rate-limit cooldown is active")
         access_token = None
         if authenticated:
-            await self.ensure_valid_access_token()
+            try:
+                await self.ensure_valid_access_token()
+            except AqaraAuthError:
+                self._last_auth_ok = False
+                raise
             if not self._access_token:
+                self._last_auth_ok = False
                 raise AqaraAuthError("Aqara access token missing")
             access_token = self._access_token
 
@@ -283,32 +304,39 @@ class AqaraApi:
         )
         usage = self._usage
         day = None
+        issued = False
         succeeded = rate_limited = False
         try:
             async with asyncio.timeout(15), self._request_slots:
                 if self.rate_limited:
-                    raise RuntimeError("Aqara API rate-limit cooldown is active")
+                    raise AqaraRateLimitError("Aqara API rate-limit cooldown is active")
+                if before_send is not None:
+                    before_send()
                 if usage is not None:
                     day = usage.begin_http(intent)
+                issued = True
                 async with self._session.post(url, data=body, headers=self._open_headers(access_token)) as resp:
-                    if resp.status == 429:
-                        rate_limited = True
+                    rate_limited = resp.status == 429
+                    response_data = None if rate_limited else await self._decode_response(resp)
+                    if rate_limited or (
+                        isinstance(response_data, dict) and str(response_data.get("code")) == "429"
+                    ):
                         retry_after = str(getattr(resp, "headers", {}).get("Retry-After", ""))
                         delay = self._retry_after_seconds(retry_after)
                         self._rate_limited_until = max(
                             self._rate_limited_until, time.monotonic() + max(delay, self._rate_limit_delay)
                         )
                         self._rate_limit_delay = min(self._rate_limit_delay * 2, 300)
-                        raise RuntimeError("Aqara API rate limit reached")
-                    response_data = await self._decode_response(resp)
+                        raise AqaraRateLimitError("Aqara API rate limit reached")
                     code_ok = isinstance(response_data, dict) and str(response_data.get("code")) == "0"
                     succeeded = 200 <= resp.status < 300 and code_ok
-                    if code_ok and not succeeded:
+                    if resp.status >= 500 or (code_ok and not succeeded):
                         raise RuntimeError("Aqara returned an unsuccessful HTTP status")
                     if not self.rate_limited:
                         self._rate_limit_delay = 30
         finally:
-            self.last_request_ok = succeeded
+            if issued:
+                self.last_request_ok = succeeded
             if usage is not None and day is not None:
                 usage.finish_http(day, intent, succeeded=succeeded, rate_limited=rate_limited)
         if not isinstance(response_data, dict):
@@ -319,12 +347,19 @@ class AqaraApi:
             getattr(resp, "status", "unknown"),
         )
 
-        if authenticated and retry_on_auth and self._is_auth_error(response_data):
+        auth_error = authenticated and self._is_auth_error(response_data)
+        if authenticated and succeeded:
+            self._last_auth_ok = True
+        if auth_error:
+            self._last_auth_ok = False
+        if auth_error and retry_on_auth and (not retry_expired_only or str(response_data.get("code")) == "108"):
             _LOGGER.debug("Aqara Open API auth retry triggered for intent=%s", intent)
             await self.refresh_access_token(force=True, rejected_token=access_token)
-            return await self._open_request(intent, data, authenticated=True, retry_on_auth=False)
+            return await self._open_request(
+                intent, data, authenticated=True, retry_on_auth=False, before_send=before_send,
+            )
 
-        if authenticated and self._is_auth_error(response_data):
+        if auth_error:
             raise AqaraAuthError(f"Aqara authentication failed for {intent}")
 
         return response_data
@@ -395,7 +430,7 @@ class AqaraApi:
     def rate_limited(self) -> bool:
         return time.monotonic() < self._rate_limited_until
 
-    async def res_write(self, payload: dict, *, retry_on_auth: bool = False) -> Any:
+    async def res_write(self, payload: dict, *, retry_on_auth: bool = False, before_send=None) -> Any:
         subject_id = payload["subjectId"]
         data = [
             {
@@ -407,7 +442,7 @@ class AqaraApi:
             }
         ]
         return await self._open_request(
-            "write.resource.device", data, authenticated=True, retry_on_auth=retry_on_auth
+            "write.resource.device", data, authenticated=True, retry_on_auth=retry_on_auth, before_send=before_send,
         )
 
     async def res_query(self, payload: dict) -> Any:
@@ -552,14 +587,49 @@ class AqaraApi:
 
     async def query_scenes_by_subject(self, did: str) -> dict:
         return await self._open_request(
-            "query.scene.listBySubjectId", {"subjectId": did},
-            authenticated=True, retry_on_auth=False,
+            "query.scene.listBySubjectId", {"subjectId": did}, authenticated=True,
         )
 
     async def query_scene_detail(self, scene_id: str) -> dict:
         return await self._open_request(
-            "query.scene.detail", {"sceneId": scene_id},
-            authenticated=True, retry_on_auth=False,
+            "query.scene.detail", {"sceneId": scene_id}, authenticated=True,
+        )
+
+    async def query_positions(self, page: int, size: int) -> dict:
+        return await self._open_request(
+            "query.position.info", {"pageNum": page, "pageSize": size}, authenticated=True,
+        )
+
+    async def query_position_detail(self, position_id: str) -> dict:
+        return await self._open_request(
+            "query.position.detail", {"positionIds": [position_id]}, authenticated=True,
+        )
+
+    async def query_action_catalog(self, model: str) -> dict:
+        return await self._open_request("query.ifttt.action", {"models": [model]}, authenticated=True)
+
+    async def query_scenes_by_position(self, position_id: str, page: int, size: int) -> dict:
+        return await self._open_request(
+            "query.scene.listByPositionId", {"positionId": position_id, "pageNum": page, "pageSize": size},
+            authenticated=True,
+        )
+
+    async def create_notification_scene(self, position_id: str, name: str, action: dict, *, before_send) -> dict:
+        return await self._open_request(
+            "config.scene.create", {"name": name, "positionId": position_id, "action": [action]},
+            authenticated=True, retry_expired_only=True, before_send=before_send,
+        )
+
+    async def run_notification_scene(self, scene_id: str, *, before_send) -> dict:
+        return await self._open_request(
+            "config.scene.run", {"sceneId": scene_id}, authenticated=True,
+            retry_expired_only=True, before_send=before_send,
+        )
+
+    async def delete_notification_scene(self, scene_id: str, *, before_send) -> dict:
+        return await self._open_request(
+            "config.scene.delete", {"sceneId": scene_id}, authenticated=True,
+            retry_expired_only=True, before_send=before_send,
         )
 
     async def query_device_sub_info(self, did: str) -> Any:

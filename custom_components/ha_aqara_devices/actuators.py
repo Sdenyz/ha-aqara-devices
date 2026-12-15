@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import time
 from typing import Any
 
+from aiohttp import ClientError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -25,8 +28,10 @@ from .audio import (
     notification_volume,
 )
 from .child_devices import parse_monitoring_value
-from .const import M1S_CN_MODEL
+from .const import DOMAIN, M1S_CN_MODEL
 from .device_info import build_child_device_info
+from .notification_scenes import SCENE_NOTIFICATION_CAPABILITY
+from .observations import ObservationSource, ResourceObservation
 
 C3_MODEL = "lumi.curtain.acn04"
 CONF_COMMISSIONED_ACTUATORS = "commissioned_actuators"
@@ -38,6 +43,9 @@ COVER_MOTOR_COMMAND = "14.2.85"
 LIGHT_STATUS = "14.7.111"
 LIGHT_ARGB = "14.7.85"
 LIGHT_BRIGHTNESS = "14.7.1006"
+LIGHT_BOUNDS = {LIGHT_STATUS: (0, 1), LIGHT_BRIGHTNESS: (1, 100), LIGHT_ARGB: (0, 0xFFFFFFFF)}
+LIGHT_VERIFY_DELAYS = (0, 0.35, 0.8)
+LIGHT_VERIFY_TIMEOUT = 4
 
 
 @dataclass(frozen=True)
@@ -96,7 +104,8 @@ SETTINGS = {
 COVER_COMMANDS = {"cover_open": 0, "cover_close": 1, "cover_stop": 2}
 CAPABILITIES = {
     M1S_CN_MODEL: {
-        NOTIFICATION_CAPABILITY: "Commission one-shot Music notifications",
+        SCENE_NOTIFICATION_CAPABILITY: "Enable native scene notifications",
+        NOTIFICATION_CAPABILITY: "Commission experimental direct Music playback",
         **{f"{name}_play": f"Start {name} playback" for name in SOUND_CHANNELS},
         **{key: f"Set {setting.label.lower()}" for key, setting in SETTINGS[M1S_CN_MODEL].items()},
     },
@@ -151,6 +160,11 @@ class AqaraActuator:
         self._lock = asyncio.Lock()
         self.command_outcome: str | None = None
 
+    @property
+    def command_lock(self) -> asyncio.Lock:
+        """Share the per-hub command transaction with scene notifications."""
+        return self._lock
+
     def enabled(self, capability: str) -> bool:
         return capability in commissioned_capabilities(self._entry.options, self.did, self.model)
 
@@ -165,16 +179,20 @@ class AqaraActuator:
         except Exception:
             raise HomeAssistantError("Aqara command prerequisites could not be read") from None
 
-    async def _write(self, capability: str | None, values: dict[str, int]) -> None:
+    async def _write(self, capability: str | None, values: dict[str, int], *, before_send=None) -> None:
         # Check again after awaited preflight operations in case the grant changed.
         if capability is not None:
             self._require(capability)
         self.command_outcome = "requested"
         try:
             async with asyncio.timeout(10):
+                options = {"before_send": before_send} if before_send is not None else {}
                 response = await self._api.res_write(
-                    {"subjectId": self.did, "data": values}, retry_on_auth=False
+                    {"subjectId": self.did, "data": values}, retry_on_auth=False, **options,
                 )
+        except HomeAssistantError:
+            self.command_outcome = "blocked"
+            raise
         except (Exception, asyncio.CancelledError) as err:
             self.command_outcome = "uncertain"
             if isinstance(err, asyncio.CancelledError):
@@ -188,27 +206,150 @@ class AqaraActuator:
     async def set_light(self, values: dict[str, int]) -> None:
         if self.model != M1S_CN_MODEL:
             raise HomeAssistantError("Aqara night light is unsupported for this model")
-        bounds = {LIGHT_STATUS: (0, 1), LIGHT_BRIGHTNESS: (1, 100), LIGHT_ARGB: (0, 0xFFFFFFFF)}
         if not values or any(
-            key not in bounds or parse_monitoring_value(value, bounds[key]) is None
+            key not in LIGHT_BOUNDS or type(value) is not int or parse_monitoring_value(value, LIGHT_BOUNDS[key]) is None
             for key, value in values.items()
         ):
             raise HomeAssistantError("Invalid M1S night light values")
         async with self._lock:
-            current = await self._read(LIGHT_STATUS)
-            if parse_monitoring_value(current.get(LIGHT_STATUS), (0, 1)) is None:
-                raise HomeAssistantError("M1S night light mode is unknown or controlled by Aqara")
-            await self._write(None, values)
-            before = self.coordinator.data
-            observed = await self._read(*values)
-            self.command_outcome = "observed_unconfirmed"
-            confirmed = {key: parse_monitoring_value(observed.get(key), bounds[key]) for key in values}
-            if confirmed != values:
-                raise HomeAssistantError("M1S night light command was not confirmed by state readback")
-            self.command_outcome = "confirmed_readback"
-            # Avoid replacing telemetry published while the readback was in flight.
-            if self.coordinator.data is before:
-                self.coordinator.async_set_updated_data({**(before or {}), **confirmed})
+            resources = tuple(dict.fromkeys((LIGHT_STATUS, *values)))
+            try:
+                async with asyncio.timeout(10):
+                    preflight = await self._read_light(resources)
+            except (ClientError, OSError, RuntimeError):
+                raise HomeAssistantError(
+                    "Aqara night light prerequisites could not be read",
+                    translation_domain=DOMAIN, translation_key="night_light_prerequisites",
+                ) from None
+            baseline = self._recent_light_rows(resources, preflight)
+            self._require_manual_light(baseline, preflight)
+            if all(self._light_matches(key, baseline.get(key), values) and baseline[key].timestamp_ms is not None for key in values):
+                self.command_outcome = "confirmed_existing"
+                self.coordinator.publish_command_observations({key: baseline[key] for key in values})
+                return
+
+            sent_at = None
+
+            def mark_dispatch() -> None:
+                nonlocal baseline, sent_at
+                baseline = self._recent_light_rows(resources, preflight)
+                self._require_manual_light(baseline, preflight)
+                sent_at = datetime.now(UTC)
+
+            await self._write(None, values, before_send=mark_dispatch)
+            await self._verify_light(values, baseline, sent_at)
+
+    @staticmethod
+    def _require_manual_light(rows: dict[str, ResourceObservation], queried: dict[str, ResourceObservation]) -> None:
+        status = rows.get(LIGHT_STATUS)
+        reported = queried.get(LIGHT_STATUS)
+        if status is None or reported is None or not reported.valid or not reported.available or (
+            parse_monitoring_value(status.value, (0, 1)) is None
+        ) or (
+            (reported.timestamp_ms or 0) >= (status.timestamp_ms or 0)
+            and parse_monitoring_value(reported.value, (0, 1)) is None
+        ):
+            raise HomeAssistantError(
+                "M1S night light mode is unknown or controlled by Aqara",
+                translation_domain=DOMAIN, translation_key="night_light_mode_unknown",
+            )
+
+    async def _read_light(self, resources: tuple[str, ...]) -> dict[str, ResourceObservation]:
+        response = await self._api.get_resource_observations({self.did: resources})
+        return response.get(self.did, {})
+
+    def _recent_light_rows(self, resources, queried) -> dict[str, ResourceObservation]:
+        rows = {}
+        for key in resources:
+            live = self.coordinator.latest_observation(key)
+            cloud = queried.get(key)
+            if cloud is not None and (
+                not cloud.valid or not cloud.available or cloud.subject_id != self.did or cloud.resource_id != key
+            ):
+                cloud = None
+            # An already accepted observation wins when a cloud row ties it.
+            if live is not None and (cloud is None or (live.timestamp_ms or 0) >= (cloud.timestamp_ms or 0)):
+                rows[key] = live
+            elif cloud is not None:
+                rows[key] = cloud
+        return rows
+
+    @staticmethod
+    def _light_matches(key: str, row: ResourceObservation | None, expected: dict[str, int]) -> bool:
+        if row is None or (value := parse_monitoring_value(row.value, LIGHT_BOUNDS[key])) is None:
+            return False
+        if key == LIGHT_ARGB and LIGHT_BRIGHTNESS in expected:
+            # With dedicated brightness confirmation, compare the color channels
+            # independently of the ARGB brightness echo.
+            return value & 0xFFFFFF == expected[key] & 0xFFFFFF
+        return value == expected[key]
+
+    @staticmethod
+    def _light_after_dispatch(row: ResourceObservation, previous: ResourceObservation | None, sent_at: datetime) -> bool:
+        timestamp = row.timestamp_ms
+        if timestamp is None or row.received_at < sent_at or timestamp < sent_at.timestamp() * 1000 - 5_000:
+            return False
+        before = previous.timestamp_ms if previous is not None else None
+        return before is None or timestamp > before or (
+            timestamp == before and row.source is ObservationSource.PUSH and row is not previous
+            and str(row.value) != str(previous.value)
+        )
+
+    async def _verify_light(self, expected, baseline, sent_at: datetime | None) -> None:
+        self.command_outcome = "accepted_unconfirmed"
+        if sent_at is None:
+            raise self._light_unconfirmed()
+
+        queried = {key: row for key, row in baseline.items() if key in expected and self._light_matches(key, row, expected)}
+
+        def confirm() -> bool:
+            rows = self._recent_light_rows(expected, queried)
+            for key in expected:
+                row = rows.get(key)
+                before = baseline.get(key)
+                if not self._light_matches(key, row, expected) or row.timestamp_ms is None:
+                    return False
+                if not self._light_matches(key, before, expected) and not self._light_after_dispatch(row, before, sent_at):
+                    return False
+            self.coordinator.publish_command_observations(rows)
+            changed = [row for key, row in rows.items() if not self._light_matches(key, baseline.get(key), expected)]
+            sources = {row.source for row in changed}
+            if sources == {ObservationSource.PUSH}:
+                self.command_outcome = "confirmed_push"
+            elif ObservationSource.PUSH in sources:
+                self.command_outcome = "confirmed_mixed"
+            else:
+                self.command_outcome = "confirmed_readback"
+            return True
+
+        if confirm():
+            return
+        with suppress(TimeoutError):
+            async with asyncio.timeout(LIGHT_VERIFY_TIMEOUT):
+                for delay in LIGHT_VERIFY_DELAYS:
+                    if delay:
+                        await asyncio.sleep(delay)
+                        if confirm():
+                            return
+                    try:
+                        reply = await self._read_light(tuple(expected))
+                    except (ClientError, OSError, RuntimeError):
+                        continue
+                    for key, row in reply.items():
+                        prior = queried.get(key)
+                        if row.valid and row.available and (prior is None or (row.timestamp_ms or 0) >= (prior.timestamp_ms or 0)):
+                            queried[key] = row
+                    if confirm():
+                        return
+        if not confirm():
+            raise self._light_unconfirmed()
+
+    @staticmethod
+    def _light_unconfirmed() -> HomeAssistantError:
+        return HomeAssistantError(
+            "M1S night light command was not confirmed by telemetry",
+            translation_domain=DOMAIN, translation_key="night_light_unconfirmed",
+        )
 
     @staticmethod
     def _require_idle_sound(values: dict[str, Any]) -> None:

@@ -995,6 +995,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     entry_data["bridge_manager"] = bridge_manager
+    if hubs_m1s:
+        from pathlib import Path
+
+        from .scene_notifications import SceneNotifications
+        from .scene_registry import SceneRegistry, registry_scope
+
+        scope = registry_scope(entry.data)
+        registry = SceneRegistry(
+            Path(hass.config.path(".storage", f"{DOMAIN}.notification_scenes.{entry.entry_id}.{scope}")),
+            scope or "unconfigured", hass.async_add_executor_job,
+        )
+        if scope is not None:
+            await registry.async_load()
+        entry_data["scene_notifications"] = SceneNotifications(
+            api, entry, registry, actuators, bridge_manager, child_devices, child_coordinators, leak_journal,
+        )
     if monitored:
         entry_data["poll_task"] = hass.async_create_background_task(
             poller.async_run(), f"{DOMAIN} grouped state polling"
@@ -1036,6 +1052,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not unload_ok:
         return False
 
+    if entry_data is not None and (notifications := entry_data.get("scene_notifications")) is not None:
+        await notifications.async_stop()
     bridge_task = None if entry_data is None else entry_data.get("bridge_task")
     if bridge_task is not None:
         bridge_task.cancel()
