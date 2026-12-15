@@ -108,6 +108,7 @@ A100_PRO_DOOR_EVENT = {
     "icon": "mdi:door",
     "inApp": "door_event",
     "api": "13.17.85",
+    "value_bounds": (0, 5),
     "value_type": "uint8_t",
     "device_class": "enum",
     "value_map": {
@@ -135,6 +136,7 @@ A100_PRO_LOCK_STATE = {
     "icon": "mdi:lock",
     "inApp": "lock_state",
     "api": "13.88.85",
+    "value_bounds": (1, 8),
     "value_type": "uint8_t",
     "device_class": "enum",
     "value_map": {

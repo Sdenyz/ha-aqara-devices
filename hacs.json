@@ -1,5 +1,5 @@
 {
-  "name": "Aqara Devices",
+  "name": "Aqara Devices Extended",
   "homeassistant": "2024.6.0",
   "render_readme": true,
   "zip_release": true,

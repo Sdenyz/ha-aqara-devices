@@ -10,3 +10,7 @@ G410_FACE_RECOGNITION_EVENT = {
 
 
 G410_EVENTS_DEF = [G410_FACE_RECOGNITION_EVENT]
+
+
+# The event entity is independent of the existing last-door-event sensor.
+A100_PRO_LIVE_DOOR_EVENT_KEY = "live_door_event"

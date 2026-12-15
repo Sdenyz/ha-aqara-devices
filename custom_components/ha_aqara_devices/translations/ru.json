@@ -1,4 +1,114 @@
 {
+    "exceptions": {
+        "invalid_notification": {
+            "message": "Выберите одну мелодию из каталога или настроенную запись и целую громкость от 0 до 100."
+        },
+        "invalid_notification_hub": {
+            "message": "Выберите китайский хаб M1S, загруженный интеграцией Aqara Devices Extended."
+        },
+        "notification_admin": {
+            "message": "Для этого действия Aqara нужны права администратора Home Assistant."
+        },
+        "notification_disabled": {
+            "message": "Уведомления через сценарии выключены для этого хаба. Включите отдельное разрешение."
+        },
+        "notification_legacy_option": {
+            "message": "Ручная проверка на изолированном хабе доступна в экспериментальном действии прямого воспроизведения Music."
+        },
+        "notification_busy": {
+            "message": "M1S уже выполняет другую команду. Уведомление отменено."
+        },
+        "notification_throttled": {
+            "message": "Действует ограничение частоты уведомлений M1S. Уведомление отменено."
+        },
+        "notification_auth": {
+            "message": "Aqara отклонила авторизацию для работы со сценарием. Проверьте авторизацию интеграции."
+        },
+        "notification_rate_limited": {
+            "message": "Aqara ограничила частоту запросов. Дождитесь окончания паузы перед повторной попыткой."
+        },
+        "notification_wet": {
+            "message": "Связанный датчик Aqara сообщает о протечке. Уведомление заблокировано."
+        },
+        "notification_unresolved_leak": {
+            "message": "Тревога связанного датчика Aqara ещё не снята. Уведомление заблокировано."
+        },
+        "notification_safety_initializing": {
+            "message": "Aqara Bridge запускается. Дождитесь готовности контроля протечек перед отправкой нового уведомления."
+        },
+        "notification_safety_bridge_disconnected": {
+            "message": "Aqara Bridge отключён или недоступен. Уведомление заблокировано."
+        },
+        "notification_safety_unknown": {
+            "message": "Aqara Bridge подключён, но хотя бы от одного датчика протечки нет надёжных показаний. Уведомление заблокировано."
+        },
+        "notification_safety_changed": {
+            "message": "Состояние защиты от протечки изменилось во время запроса. Уведомление отменено."
+        },
+        "notification_alarm_reported": {
+            "message": "M1S недавно сообщил об активном статусе Alarm. Уведомление заблокировано."
+        },
+        "scene_registry_unavailable": {
+            "message": "Не удалось проверить или сохранить реестр сценариев для этой учётной записи Aqara."
+        },
+        "notification_scene_limit": {
+            "message": "Достигнут настроенный предел сценариев уведомлений."
+        },
+        "notification_scene_missing": {
+            "message": "Для этой мелодии и выбранной громкости нет зарегистрированной сцены. В управлении сценами уведомлений M1S подготовьте или подключите сцену с точным сочетанием мелодии и громкости."
+        },
+        "notification_scene_already_registered": {
+            "message": "Эта сцена уже зарегистрирована для выбранного хаба, мелодии и громкости. Для повторной проверки выберите «Подготовить или сверить сцену»."
+        },
+        "notification_scene_invalid": {
+            "message": "Сценарий не соответствует одному немедленному действию Music для выбранного хаба, расположения, мелодии и громкости."
+        },
+        "notification_scene_unavailable": {
+            "message": "Aqara не предоставила сценарий. Возможно, он удалён или права доступа изменились."
+        },
+        "notification_scene_unvalidated": {
+            "message": "Aqara не подтвердила независимо, что сценарий находится в выбранном расположении."
+        },
+        "notification_scene_validation_expired": {
+            "message": "Срок проверки сценария истёк до отправки команды. Запустите операцию заново, чтобы перепроверить сценарий."
+        },
+        "notification_scene_rejected": {
+            "message": "Aqara отклонила операцию со сценарием."
+        },
+        "notification_position_unknown": {
+            "message": "Aqara не подтвердила расположение этого хаба."
+        },
+        "notification_catalog_missing": {
+            "message": "В каталоге Aqara для этого M1S нет запрошенного действия Music."
+        },
+        "notification_create_uncertain": {
+            "message": "Исход создания сценария неизвестен. Сверьте результат перед созданием сценария с этими параметрами."
+        },
+        "notification_run_uncertain": {
+            "message": "Исход запуска сценария неизвестен. Проверьте хаб перед повтором."
+        },
+        "notification_delete_uncertain": {
+            "message": "Исход удаления сценария неизвестен. Сверьте запись перед повтором."
+        },
+        "notification_manage_input": {
+            "message": "Укажите допустимую операцию и нужные для неё поля сценария или мелодии."
+        },
+        "notification_delete_denied": {
+            "message": "Для удаления выберите сценарий, созданный интеграцией, и повторите его точный ID."
+        },
+        "notification_detach_denied": {
+            "message": "Для отвязки выберите принятый или восстановленный сценарий и повторите его точный ID."
+        },
+        "night_light_prerequisites": {
+            "message": "Не удалось прочитать состояние ночника Aqara перед отправкой команды."
+        },
+        "night_light_mode_unknown": {
+            "message": "Режим ночника M1S неизвестен или управляется Aqara."
+        },
+        "night_light_unconfirmed": {
+            "message": "Команда ночника M1S не подтверждена телеметрией."
+        }
+    },
     "config": {
         "step": {
             "user": {
@@ -64,7 +174,24 @@
         }
     },
     "entity": {
+    "light": {
+      "m1s_night_light": {
+        "name": "Ночник"
+      }
+    },
         "binary_sensor": {
+            "unresolved_leak": {
+                "name": "Не закрыта тревога о протечке"
+            },
+      "water_leak": {
+        "name": "Протечка воды"
+      },
+      "curtain_calibrated": {
+        "name": "Ход откалиброван"
+      },
+      "curtain_hand_pull": {
+        "name": "Запуск вручную"
+      },
             "night_vision": {
                 "name": "Ночное видение"
             },
@@ -133,11 +260,101 @@
             }
         },
         "event": {
+      "a100_pro_live_door_event": {
+        "name": "Событие двери в реальном времени",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "door_opened": "Дверь открыта",
+              "door_closed": "Дверь закрыта",
+              "timeout_without_closing": "Тайм-аут закрытия",
+              "knock_on_the_door": "Стук",
+              "attempted_break_in": "Попытка взлома",
+              "door_ajar": "Дверь приоткрыта"
+            }
+          }
+        }
+      },
             "face_recognition_event": {
                 "name": "Событие распознавания лица"
             }
         },
         "sensor": {
+            "local_api_requests": {"name": "Локальные запросы API за сегодня"},
+            "engineering_status": {
+                "name": "Состояние интеграции",
+                "state": {
+                    "initializing": "Инициализация",
+                    "degraded": "Сбой связи",
+                    "ready": "Готово"
+                }
+            },
+      "m1s_alarm_tone": {
+        "name": "Номер мелодии тревоги"
+      },
+      "m1s_alarm_duration": {
+        "name": "Настройка длительности тревоги"
+      },
+      "m1s_alarm_volume": {
+        "name": "Настройка громкости тревоги"
+      },
+      "m1s_doorbell_tone": {
+        "name": "Номер мелодии звонка"
+      },
+      "m1s_doorbell_duration": {
+        "name": "Настройка длительности звонка"
+      },
+      "m1s_doorbell_volume": {
+        "name": "Настройка громкости звонка"
+      },
+      "m1s_music_tone": {
+        "name": "Номер мелодии музыки"
+      },
+      "m1s_music_duration": {
+        "name": "Настройка длительности музыки"
+      },
+      "m1s_music_volume": {
+        "name": "Настройка громкости музыки"
+      },
+      "m1s_system_volume": {
+        "name": "Настройка системной громкости"
+      },
+      "zigbee_link_quality": {
+        "name": "Качество связи Zigbee"
+      },
+      "reported_model": {
+        "name": "Модель по данным Aqara"
+      },
+      "alarm_playback": {
+        "name": "Последний отчёт Alarm (может сохраняться)"
+      },
+      "doorbell_playback": {
+        "name": "Статус воспроизведения звонка"
+      },
+      "music_playback": {
+        "name": "Последний отчёт Music (может сохраняться)"
+      },
+      "wifi_signal": {
+        "name": "Уровень сигнала Wi-Fi"
+      },
+      "curtain_position": {
+        "name": "Открытие штор"
+      },
+      "curtain_operation": {
+        "name": "Статус работы мотора"
+      },
+      "curtain_travel_time": {
+        "name": "Время полного хода"
+      },
+      "curtain_opening_side": {
+        "name": "Сторона открытия"
+      },
+      "curtain_polarity": {
+        "name": "Полярность движения"
+      },
+      "curtain_speed": {
+        "name": "Скорость мотора"
+      },
             "gateway_time_zone": {
                 "name": "Часовой пояс шлюза"
             },
@@ -586,15 +803,65 @@
         }
     },
     "options": {
+        "abort": {
+            "no_notification_hub": "Китайский M1S не загружен.",
+            "no_actuators": "Поддерживаемые приводы Aqara не обнаружены."
+        },
         "step": {
+            "notification_scenes": {
+                "title": "Сценарии уведомлений M1S",
+                "description": "Лимит действует на реестр этой учётной записи. Ноль секунд означает проверку сцены перед каждым запуском.",
+                "data": {
+                    "scene_cache_limit": "Максимум зарегистрированных сцен",
+                    "scene_validation_seconds": "Срок проверки своей сцены, с"
+                }
+            },
+            "grouped_polling": {
+                "title": "Групповой опрос",
+                "description": "Локальные размеры запросов и интервалы сверки. По умолчанию датчики протечки опрашиваются раз в пять минут.",
+                "data": {
+                    "devices_per_request": "Устройств в запросе",
+                    "resources_per_request": "Пар ресурсов в запросе",
+                    "leak_interval": "Интервал датчиков протечки, с",
+                    "hub_interval": "Интервал M1S, с",
+                    "curtain_interval": "Интервал штор, с",
+                    "lock_interval": "Интервал A100 Pro, с"
+                }
+            },
+            "custom_ringtones": {
+                "title": "Установленные мелодии M1S",
+                "data": {
+                    "device": "Китайский M1S"
+                }
+            },
+            "custom_slots": {
+                "title": "Установленные мелодии M1S",
+                "description": "Укажите до пяти установленных записей, по одной на строку в формате 101=Название. Пустой список удаляет псевдонимы.",
+                "data": {
+                    "slots": "Названия установленных записей"
+                }
+            },
+            "actuators": {
+                "title": "Пусконаладка приводов",
+                "data": {"device": "Устройство"}
+            },
+            "actuator_capabilities": {
+                "title": "Пусконаладка приводов",
+                "description": "Уведомления через нативные сцены Aqara имеют отдельное разрешение для поддерживаемого китайского M1S. Экспериментальные команды прямой записи проверяйте на изолированном устройстве и разрешайте по одной. Снимите отметку, чтобы отозвать разрешение.",
+                "data": {"capabilities": "Разрешённые команды"}
+            },
             "account_bridge": {},
             "init": {
                 "title": "Aqara Devices",
                 "description": "Choose which Aqara settings you want to update.",
                 "menu_options": {
+                    "notification_scenes": "Сценарии уведомлений M1S",
+                    "grouped_polling": "Групповой опрос",
+                    "custom_ringtones": "Установленные мелодии M1S",
                     "account_bridge": "Account and bridge",
                     "go2rtc": "go2rtc",
-                    "camera_streams": "Camera streams"
+                    "camera_streams": "Camera streams",
+                    "actuators": "Пусконаладка приводов"
                 }
             },
             "camera_streams": {
@@ -607,11 +874,169 @@
             }
         },
         "error": {
+            "invalid_ringtone_slots": "Введите уникальные номера от 101 до 130 и разные названия, до пяти записей.",
             "auth": "Authentication failed, please verify the account, region, and authorization code.",
             "integration_not_loaded": "The integration must be loaded before camera streams can be configured.",
             "no_camera_devices": "No supported Aqara camera devices are currently discovered.",
             "camera_not_found": "The selected camera is no longer available.",
             "go2rtc_not_configured": "Configure the go2rtc connection before adding camera streams."
+        }
+    },
+    "services": {
+        "manage_notification_scene": {
+            "name": "Управлять сценариями уведомлений M1S",
+            "description": "Показывает записи, подготавливает, подключает и удаляет сценарии по запросу администратора.",
+            "fields": {
+                "device_id": {
+                    "name": "Хаб",
+                    "description": "Выберите китайский хаб M1S."
+                },
+                "ringtone": {
+                    "name": "Встроенная мелодия",
+                    "description": "Выберите мелодию или укажите пользовательскую запись ниже."
+                },
+                "custom_ringtone": {
+                    "name": "Пользовательская мелодия",
+                    "description": "Номер настроенной записи или локальный псевдоним."
+                },
+                "volume": {
+                    "name": "Громкость воспроизведения",
+                    "description": "Требуется для подготовки или подключения сценария."
+                },
+                "operation": {
+                    "name": "Операция"
+                },
+                "scene_id": {
+                    "name": "ID сценария Aqara",
+                    "description": "Требуется для подключения, удаления или отвязки."
+                },
+                "confirmation": {
+                    "name": "Подтверждение удаления",
+                    "description": "Повторите точный ID сценария."
+                }
+            }
+        },
+        "play_notification_direct": {
+            "name": "Проверить прямое воспроизведение M1S",
+            "description": "Экспериментальная запись ресурсов Music через отдельное разрешение на изолированном хабе.",
+            "fields": {
+                "device_id": {
+                    "name": "Хаб",
+                    "description": "Выберите китайский хаб M1S."
+                },
+                "ringtone": {
+                    "name": "Встроенная мелодия",
+                    "description": "Выберите мелодию или укажите пользовательскую запись ниже."
+                },
+                "custom_ringtone": {
+                    "name": "Пользовательская мелодия",
+                    "description": "Номер настроенной записи или локальный псевдоним."
+                },
+                "volume": {
+                    "name": "Громкость воспроизведения"
+                },
+                "isolated_manual_check": {
+                    "name": "Ручная проверка на изолированном хабе",
+                    "description": "Прямой вызов администратором на изолированном хабе, который проверен на месте."
+                }
+            }
+        },
+        "play_notification": {
+            "name": "Воспроизвести уведомление M1S",
+            "description": "Запускает подготовленный одноразовый сценарий Music на разрешённом M1S. Ответ сообщает о принятии команды Aqara.",
+            "fields": {
+                "device_id": {
+                    "name": "Хаб",
+                    "description": "Выберите китайский хаб M1S."
+                },
+                "ringtone": {
+                    "name": "Встроенная мелодия",
+                    "description": "Выберите мелодию или укажите пользовательскую запись ниже."
+                },
+                "custom_ringtone": {
+                    "name": "Пользовательская мелодия",
+                    "description": "Номер настроенной записи или локальный псевдоним."
+                },
+                "volume": {
+                    "name": "Громкость воспроизведения"
+                }
+            }
+        },
+        "discover_scenes": {
+            "name": "Найти сцены Aqara",
+            "description": "Прочитать метаданные сцен, доступных для выбранного устройства.",
+            "fields": {
+                "device_id": {
+                    "name": "Устройство"
+                },
+                "scene_id": {
+                    "name": "ID сцены из списка",
+                    "description": "Необязательное чтение сведений о найденной сцене."
+                }
+            }
+        }
+    },
+    "selector": {
+        "m1s_scene_operation": {
+            "options": {
+                "list": "Показать записи",
+                "prepare": "Подготовить или сверить сцену",
+                "adopt": "Подключить существующую сцену",
+                "delete": "Удалить сцену интеграции",
+                "detach": "Отвязать подключённую сцену"
+            }
+        },
+        "actuator_capability": {
+            "options": {
+                "scene_notification": "Разрешить уведомления через нативные сцены Aqara",
+                "music_notification": "Экспериментальное прямое воспроизведение Music на изолированном устройстве",
+                "alarm_play": "Воспроизвести сигнал Alarm",
+                "doorbell_play": "Воспроизвести звонок Doorbell",
+                "music_play": "Воспроизвести мелодию Music",
+                "alarm_tone": "Настроить мелодию Alarm",
+                "alarm_volume": "Настроить громкость Alarm",
+                "alarm_duration": "Настроить длительность Alarm",
+                "doorbell_tone": "Настроить мелодию Doorbell",
+                "doorbell_volume": "Настроить громкость Doorbell",
+                "doorbell_duration": "Настроить длительность Doorbell",
+                "music_tone": "Настроить мелодию Music",
+                "music_volume": "Настроить громкость Music",
+                "music_duration": "Настроить длительность Music",
+                "cover_open": "Открыть штору",
+                "cover_close": "Закрыть штору",
+                "cover_stop": "Остановить штору",
+                "cover_position": "Установить положение шторы",
+                "curtain_speed": "Настроить скорость шторы"
+            }
+        },
+        "m1s_builtin_ringtone": {
+            "options": {
+                "0": "Полицейская сирена 1",
+                "1": "Полицейская сирена 2",
+                "2": "Сигнал происшествия",
+                "3": "Обратный отсчёт",
+                "4": "Крик призрака",
+                "5": "Выстрел снайпера",
+                "6": "Звук боя",
+                "7": "Сигнал воздушной тревоги",
+                "8": "Лай собаки",
+                "10": "Дверной звонок",
+                "11": "Стук в дверь",
+                "12": "Забавный звук",
+                "13": "Будильник",
+                "14": "Постановка на охрану",
+                "15": "Снятие с охраны",
+                "20": "MiMix",
+                "21": "Enthusiastic",
+                "22": "GuitarClassic",
+                "23": "IceWorldPiano",
+                "24": "LeisureTime",
+                "25": "Childhood",
+                "26": "MorningStreamlet",
+                "27": "MusixBox",
+                "28": "Orange",
+                "29": "Thinker"
+            }
         }
     }
 }

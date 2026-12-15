@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "scope": "b22396f982b18da4176c5e83f5f9e8ffbdcdc5d354cf4cef0c49c7e88f516da3",
+  "records": [
+    {
+      "hub_id": "lumi1.fixture-hub",
+      "position_id": "real2.fixture-room",
+      "sound": {
+        "kind": "builtin",
+        "audio_id": 10,
+        "volume": 10
+      },
+      "fingerprint": "98426c22e71e5e7f53a727cef468fc7ef2f137e3d3bb624f42ca5b73f8bdb161",
+      "scene_id": "AL.fixture-doorbell",
+      "creation_name": null,
+      "ownership": "adopted",
+      "state": "valid",
+      "last_validated": "2026-12-15T10:00:00+00:00"
+    },
+    {
+      "hub_id": "lumi1.fixture-hub",
+      "position_id": "real2.fixture-room",
+      "sound": {
+        "kind": "custom",
+        "audio_id": 101,
+        "volume": 10
+      },
+      "fingerprint": "377ff83fdc8dc23c8bd44f6c017210f5dc6c0c7e05fe8f08d68959baa931188f",
+      "scene_id": "AL.fixture-custom",
+      "creation_name": "HA08 M1S fixture-marker",
+      "ownership": "owned",
+      "state": "invalid",
+      "last_validated": "2026-12-15T10:01:00+00:00"
+    },
+    {
+      "hub_id": "lumi1.fixture-other-hub",
+      "position_id": "real2.fixture-room",
+      "sound": {
+        "kind": "builtin",
+        "audio_id": 11,
+        "volume": 10
+      },
+      "fingerprint": "74f580fdc060ae004c0cee22f1013615f8a2f761247c71a11342439513939a1c",
+      "scene_id": null,
+      "creation_name": "HA08 M1S fixture-pending-create",
+      "ownership": "pending",
+      "state": "pending_create",
+      "last_validated": null
+    },
+    {
+      "hub_id": "lumi1.fixture-hub",
+      "position_id": "real2.fixture-room",
+      "sound": {
+        "kind": "builtin",
+        "audio_id": 23,
+        "volume": 10
+      },
+      "fingerprint": "eaee0f6f5b948383899572e738444cc956ac3657f49d17b912433241e93dbe90",
+      "scene_id": "AL.fixture-pending-delete",
+      "creation_name": "HA08 M1S fixture-pending-delete",
+      "ownership": "owned",
+      "state": "pending_delete",
+      "last_validated": null
+    }
+  ]
+}

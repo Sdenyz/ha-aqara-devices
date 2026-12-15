@@ -4,6 +4,7 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 
+from .actuators import AqaraActuatorEntity
 from .api import AqaraApi
 from .const import (
     DOMAIN,
@@ -172,6 +173,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             )
         )
 
+    entities.extend(
+        AqaraPlaybackButton(actuator, channel)
+        for actuator in data.get("actuators", {}).values()
+        for channel in ("doorbell", "music")
+        if actuator.enabled(f"{channel}_play")
+    )
     async_add_entities(entities)
 
 
@@ -273,3 +280,15 @@ class AqaraResourceButton(ButtonEntity):
         resp = await self._api.res_write(payload)
         if str(resp.get("code")) != "0":
             raise Exception(f"Aqara API error: {resp}")
+
+
+
+class AqaraPlaybackButton(AqaraActuatorEntity, ButtonEntity):
+    """Start the configured bounded playback without claiming ownership."""
+
+    def __init__(self, actuator, channel: str) -> None:
+        super().__init__(actuator, f"{channel}_play")
+        self._channel = channel
+
+    async def async_press(self) -> None:
+        await self.actuator.play(self._channel)

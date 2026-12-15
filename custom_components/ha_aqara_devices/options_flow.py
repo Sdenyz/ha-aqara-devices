@@ -5,7 +5,13 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import aiohttp_client
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
     AREA_OPTIONS,
@@ -64,10 +70,159 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self) -> None:
         self._pending_input: dict[str, Any] | None = None
         self._selected_camera_did: str | None = None
+        self._selected_actuator: str | None = None
         self._discovered_homekit: dict[str, str] = {}
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        return self.async_show_menu(step_id="init", menu_options=["account_bridge", "go2rtc", "camera_streams"])
+        return self.async_show_menu(step_id="init", menu_options=[
+            "account_bridge", "go2rtc", "camera_streams", "actuators", "grouped_polling", "custom_ringtones",
+            "notification_scenes",
+        ])
+
+    async def async_step_notification_scenes(self, user_input: dict[str, Any] | None = None):
+        from .notification_scenes import (
+            CONF_SCENE_CACHE_LIMIT, CONF_SCENE_VALIDATION_SECONDS, DEFAULT_SCENE_LIMIT, DEFAULT_VALIDATION_SECONDS,
+            MAX_SCENE_LIMIT, MAX_VALIDATION_SECONDS, scene_option,
+        )
+
+        options = dict(self.config_entry.options)
+        fields = (
+            (CONF_SCENE_CACHE_LIMIT, DEFAULT_SCENE_LIMIT, 1, MAX_SCENE_LIMIT),
+            (CONF_SCENE_VALIDATION_SECONDS, DEFAULT_VALIDATION_SECONDS, 0, MAX_VALIDATION_SECONDS),
+        )
+        schema = vol.Schema({
+            vol.Required(key, default=scene_option(options, key, default, minimum, maximum)):
+                vol.All(int, vol.Range(min=minimum, max=maximum))
+            for key, default, minimum, maximum in fields
+        })
+        if user_input is not None:
+            options.update(schema(user_input))
+            return await self._async_finish_options(options)
+        return self.async_show_form(step_id="notification_scenes", data_schema=schema)
+
+    async def async_step_grouped_polling(self, user_input: dict[str, Any] | None = None):
+        from .polling import CONF_GROUPED_POLLING, POLLING_RANGES, polling_options
+
+        options = dict(self.config_entry.options)
+        if user_input is not None:
+            options[CONF_GROUPED_POLLING] = user_input
+            return await self._async_finish_options(options)
+        defaults = polling_options(options)
+        return self.async_show_form(
+            step_id="grouped_polling",
+            data_schema=vol.Schema({
+                vol.Required(key, default=defaults[key]): vol.All(int, vol.Range(min=minimum, max=maximum))
+                for key, (minimum, maximum) in POLLING_RANGES.items()
+            }),
+        )
+
+    async def async_step_custom_ringtones(self, user_input: dict[str, Any] | None = None):
+        from .const import M1S_CN_MODEL
+
+        runtime = self._runtime_entry_data() or {}
+        choices = {
+            did: f"{actuator.device.get('deviceName') or actuator.model} ({did[-6:]})"
+            for did, actuator in runtime.get("actuators", {}).items() if actuator.model == M1S_CN_MODEL
+        }
+        if not choices:
+            return self.async_abort(reason="no_notification_hub")
+        if user_input is not None:
+            if user_input["device"] not in choices:
+                return self.async_abort(reason="no_notification_hub")
+            self._selected_actuator = user_input["device"]
+            return await self.async_step_custom_slots()
+        return self.async_show_form(
+            step_id="custom_ringtones", data_schema=vol.Schema({vol.Required("device"): vol.In(choices)})
+        )
+
+    async def async_step_custom_slots(self, user_input: dict[str, Any] | None = None):
+        from .audio import CONF_CUSTOM_RINGTONES, custom_ringtones, parse_custom_ringtones
+        from .const import M1S_CN_MODEL
+
+        did = self._selected_actuator
+        runtime = self._runtime_entry_data() or {}
+        hub = runtime.get("actuators", {}).get(did)
+        if hub is None or hub.model != M1S_CN_MODEL:
+            return self.async_abort(reason="no_notification_hub")
+
+        options = dict(self.config_entry.options)
+        rows = "\n".join(f"{slot}={name}" for slot, name in custom_ringtones(options, did).items())
+        errors = {}
+        if user_input is not None:
+            rows = user_input.get("slots", "")
+            try:
+                slots = parse_custom_ringtones(rows)
+            except ValueError:
+                errors["slots"] = "invalid_ringtone_slots"
+            else:
+                existing = options.get(CONF_CUSTOM_RINGTONES)
+                by_device = dict(existing) if isinstance(existing, dict) else {}
+                if slots:
+                    by_device[did] = slots
+                else:
+                    by_device.pop(did, None)
+                options[CONF_CUSTOM_RINGTONES] = by_device
+                return await self._async_finish_options(options)
+        return self.async_show_form(
+            step_id="custom_slots",
+            data_schema=vol.Schema({
+                vol.Optional("slots", default=rows): TextSelector(TextSelectorConfig(multiline=True)),
+            }),
+            errors=errors,
+        )
+
+    async def async_step_actuators(self, user_input: dict[str, Any] | None = None):
+        data = self._runtime_entry_data() or {}
+        devices = data.get("actuators", {})
+        if not devices:
+            return self.async_abort(reason="no_actuators")
+        if user_input is not None:
+            if user_input["device"] not in devices:
+                return self.async_abort(reason="no_actuators")
+            self._selected_actuator = user_input["device"]
+            return await self.async_step_actuator_capabilities()
+        choices = {
+            did: f"{actuator.device.get('deviceName') or actuator.model} ({did[-6:]})"
+            for did, actuator in devices.items()
+        }
+        return self.async_show_form(
+            step_id="actuators", data_schema=vol.Schema({vol.Required("device"): vol.In(choices)})
+        )
+
+    async def async_step_actuator_capabilities(self, user_input: dict[str, Any] | None = None):
+        from .actuators import CAPABILITIES, CONF_COMMISSIONED_ACTUATORS, commissioned_capabilities
+
+        did = self._selected_actuator
+        data = self._runtime_entry_data() or {}
+        actuator = data.get("actuators", {}).get(did)
+        if actuator is None:
+            return self.async_abort(reason="no_actuators")
+        choices = CAPABILITIES[actuator.model]
+        options = dict(self.config_entry.options)
+        if user_input is not None:
+            selected = [key for key in choices if key in user_input["capabilities"]]
+            existing = options.get(CONF_COMMISSIONED_ACTUATORS, {})
+            devices = dict(existing) if isinstance(existing, dict) else {}
+            if selected:
+                devices[did] = {"model": actuator.model, "capabilities": selected}
+            else:
+                devices.pop(did, None)
+            options[CONF_COMMISSIONED_ACTUATORS] = devices
+            return await self._async_finish_options(options)
+
+        selected = list(commissioned_capabilities(options, did, actuator.model))
+        return self.async_show_form(
+            step_id="actuator_capabilities",
+            data_schema=vol.Schema({
+                vol.Required("capabilities", default=selected): SelectSelector(
+                    SelectSelectorConfig(
+                        options=list(choices),
+                        translation_key="actuator_capability",
+                        multiple=True,
+                    )
+                ),
+            }),
+        )
 
     async def async_step_account_bridge(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}

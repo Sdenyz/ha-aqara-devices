@@ -13,12 +13,12 @@ from .binary_sensors import (
     M3_BINARY_SENSORS_DEF,
 )
 from .const import EVENT_ID_SUFFIX, EVENT_TIME_SUFFIX, FP2_MODEL, FP300_MODEL, G410_MODELS
-from .events import G410_EVENTS_DEF
+from .events import A100_PRO_LIVE_DOOR_EVENT_KEY, G410_EVENTS_DEF
 from .fp2 import FP2_BINARY_SENSORS_DEF, FP2_SENSOR_SPECS
 from .fp300 import FP300_BINARY_SENSORS_DEF, FP300_SENSOR_SPECS
 from .numbers import ALL_NUMBERS_DEF, G2H_PRO_NUMBERS_DEF, G410_NUMBERS_DEF, G4_NUMBERS_DEF, M100_NUMBERS_DEF, M200_NUMBERS_DEF, M3_NUMBERS_DEF
 from .selects import FP300_SELECTS_DEF, G410_SELECTS_DEF, G4_SELECTS_DEF, M100_SELECTS_DEF, M200_SELECTS_DEF, M3_SELECTS_DEF
-from .sensors import A100_PRO_SENSORS_DEF, ACN002_SENSORS_DEF, G410_SENSORS_DEF, G4_SENSORS_DEF, M100_SENSORS_DEF, M3_SENSORS_DEF
+from .sensors import A100_PRO_DOOR_EVENT, A100_PRO_SENSORS_DEF, ACN002_SENSORS_DEF, G410_SENSORS_DEF, G4_SENSORS_DEF, M100_SENSORS_DEF, M3_SENSORS_DEF
 from .switches import ALL_SWITCHES_DEF, G2H_PRO_SWITCHES_DEF, G410_SWITCHES_DEF, G4_SWITCHES_DEF, M100_SWITCHES_DEF
 
 
@@ -319,6 +319,9 @@ def _collect_a100_pro_resources(enabled_unique_ids: set[str], did: str) -> list[
     resource_ids: dict[str, None] = {}
     for spec in A100_PRO_STATE_SPECS:
         _append_resource_if_enabled(resource_ids, enabled_unique_ids, f"{did}_{spec['inApp']}", spec)
+    _append_resource_if_enabled(
+        resource_ids, enabled_unique_ids, f"{did}_{A100_PRO_LIVE_DOOR_EVENT_KEY}", A100_PRO_DOOR_EVENT
+    )
     return list(resource_ids)
 
 

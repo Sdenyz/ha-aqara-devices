@@ -42,3 +42,128 @@ close_pairing_mode:
       example: "lumi1.xxxxxx"
       selector:
         text:
+
+play_notification:
+  name: Play M1S notification
+  description: Run a prepared one-shot Aqara Music scene on an enabled China M1S. Aqara reports command acceptance.
+  fields:
+    device_id: &m1s_hub
+      name: Hub
+      description: Select a China M1S hub.
+      required: true
+      selector:
+        device:
+          filter:
+            - integration: ha_aqara_devices
+              model: lumi.gateway.acn004
+    ringtone: &m1s_ringtone
+      name: Built-in ringtone
+      description: Select a built-in ringtone or enter a configured custom ringtone below.
+      selector:
+        select:
+          translation_key: m1s_builtin_ringtone
+          options:
+            - "0"
+            - "1"
+            - "2"
+            - "3"
+            - "4"
+            - "5"
+            - "6"
+            - "7"
+            - "8"
+            - "10"
+            - "11"
+            - "12"
+            - "13"
+            - "14"
+            - "15"
+            - "20"
+            - "21"
+            - "22"
+            - "23"
+            - "24"
+            - "25"
+            - "26"
+            - "27"
+            - "28"
+            - "29"
+    custom_ringtone: &m1s_custom_ringtone
+      name: Custom ringtone
+      description: Enter the configured slot number or local alias of an installed recording.
+      selector:
+        text:
+    volume: &m1s_volume
+      name: Playback volume
+      required: true
+      selector:
+        number: &m1s_volume_range
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+
+play_notification_direct:
+  name: Test direct M1S Music playback
+  description: Experimental one-shot resource writes using the separate direct Music grant on an isolated hub.
+  fields:
+    device_id: *m1s_hub
+    ringtone: *m1s_ringtone
+    custom_ringtone: *m1s_custom_ringtone
+    volume: *m1s_volume
+    isolated_manual_check:
+      name: Isolated manual commissioning check
+      description: Direct administrator test only. Confirm an isolated hub is physically idle before using historical status.
+      selector:
+        boolean:
+
+manage_notification_scene:
+  name: Manage M1S notification scenes
+  description: As an administrator, list registrations, prepare an exact sound and volume, adopt a scene, or remove a registration.
+  fields:
+    device_id: *m1s_hub
+    operation:
+      name: Operation
+      required: true
+      selector:
+        select:
+          translation_key: m1s_scene_operation
+          options:
+            - list
+            - prepare
+            - adopt
+            - delete
+            - detach
+    ringtone: *m1s_ringtone
+    custom_ringtone: *m1s_custom_ringtone
+    volume:
+      name: Playback volume
+      description: Required for preparing or adopting a scene.
+      selector:
+        number: *m1s_volume_range
+    scene_id:
+      name: Aqara scene ID
+      description: Required for adoption, deletion or detachment.
+      selector:
+        text:
+    confirmation:
+      name: Confirm removal
+      description: Enter the exact scene ID again for deletion or detachment.
+      selector:
+        text:
+
+discover_scenes:
+  name: Discover Aqara scenes
+  description: Read scene metadata visible to this Aqara account for a selected hub or A100 Pro.
+  fields:
+    device_id:
+      name: Subject device
+      required: true
+      selector:
+        device:
+          integration: ha_aqara_devices
+    scene_id:
+      name: Listed scene ID
+      description: Optionally request details for a scene returned by the list.
+      selector:
+        text:

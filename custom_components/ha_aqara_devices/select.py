@@ -3,6 +3,7 @@ from typing import Any, Dict
 import logging
 
 from homeassistant.core import HomeAssistant
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.select import SelectEntity
 from homeassistant.helpers.update_coordinator import (
@@ -10,6 +11,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 
+from .actuators import SETTINGS, AqaraActuatorEntity
 from .api import AqaraApi
 from .bridge_specs import g410_specs_for_model
 from .const import (
@@ -179,6 +181,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             )
             entities.append(select)
 
+    entities.extend(
+        AqaraCommissionedTone(actuator, key)
+        for actuator in data.get("actuators", {}).values()
+        for key, setting in SETTINGS[actuator.model].items()
+        if setting.options and actuator.enabled(key)
+    )
     async_add_entities(entities)
 
 
@@ -248,3 +256,21 @@ class AqaraSelect(CoordinatorEntity, SelectEntity):
         if str(resp.get("code")) != "0":
             raise Exception(f"Aqara API error: {resp}")
         await self.coordinator.async_request_refresh()
+
+
+
+class AqaraCommissionedTone(AqaraActuatorEntity, SelectEntity):
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, actuator, key: str) -> None:
+        self._setting = SETTINGS[actuator.model][key]
+        super().__init__(actuator, key, self._setting.label)
+        self._attr_options = [str(option) for option in self._setting.options]
+
+    @property
+    def current_option(self) -> str | None:
+        value = self._setting.decode((self.coordinator.data or {}).get(self._setting.resource_id))
+        return str(value) if value is not None else None
+
+    async def async_select_option(self, option: str) -> None:
+        await self.actuator.set_setting(self.capability, option)
