@@ -1,0 +1,48 @@
+name: Publish verified BRIDGE-004 assets
+on:
+  push:
+    branches: [ha08/distribute-dev8]
+    paths: [HA08-BRIDGE-004.zip]
+permissions:
+  contents: write
+concurrency: ha08-release-dev8
+jobs:
+  release:
+    if: github.repository == 'Sdenyz/ha-aqara-devices'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_REPO: Sdenyz/ha-aqara-devices
+      TAG: 1.5.3-dev.8
+      SHA: 790c109c80f3f08721baeec324e70fcc244c8132
+      API: repos/Sdenyz/ha-aqara-devices/releases/484929093
+    steps:
+      - name: Check the original kit and extract verified release files
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch --depth=1 "https://github.com/$GH_REPO.git" "$GITHUB_SHA"
+          git show FETCH_HEAD:HA08-BRIDGE-004.zip > HA08-BRIDGE-004.zip
+          echo 'b4e42175159cd0800e95b1f1e3f118ce34d06969bbdcffdca21ee66aa4611300  HA08-BRIDGE-004.zip' > HA08-BRIDGE-004.zip.sha256
+          sha256sum -c HA08-BRIDGE-004.zip.sha256
+          unzip -q HA08-BRIDGE-004.zip
+          (cd HA08-BRIDGE-004 && sha256sum -c SHA256SUMS)
+          cp HA08-BRIDGE-004/{install/ha-aqara-devices.zip,manifest.json} .
+          echo '413c786f45c1be9710a23d0177966225339a15b806c9e21a8a8a03707ff173cf  ha-aqara-devices.zip' | sha256sum -c -
+          sha256sum HA08-BRIDGE-004.zip ha-aqara-devices.zip manifest.json > SHA256SUMS
+      - name: Publish only the empty pre-approved draft after asset verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "$API" | jq -e '.draft and .prerelease and .tag_name==env.TAG and .target_commitish==env.SHA and (.assets|length)==0'
+          test -z "$(git ls-remote --tags "https://github.com/$GH_REPO.git" "refs/tags/$TAG")"
+          files=(HA08-BRIDGE-004.zip HA08-BRIDGE-004.zip.sha256 ha-aqara-devices.zip manifest.json SHA256SUMS)
+          gh release upload "$TAG" "${files[@]}"
+          gh api "$API" > verified.json
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file"|cut -d' ' -f1)"
+            jq -e --arg name "$file" --arg digest "$digest" '.assets[]|select(.name==$name and .state=="uploaded")|.digest==$digest' verified.json
+          done
+          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" | jq -e '.object.sha==env.SHA'
+          gh api -X PATCH "$API" -F draft=false -F prerelease=true -f make_latest=false | jq -e '(.draft|not) and .prerelease and .tag_name==env.TAG'
