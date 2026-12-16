@@ -753,10 +753,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await usage.async_flush()
         raise ConfigEntryNotReady("Aqara bridge configuration missing. Update the integration options.")
 
-    from .leaks import LeakJournal
+    from pathlib import Path
 
-    leak_store = Store(hass, 1, f"{DOMAIN}.leaks.{entry.entry_id}", private=True)
-    leak_journal = LeakJournal(leak_store, await leak_store.async_load())
+    from homeassistant.util.file import write_utf8_file_atomic
+
+    from .child_devices import LEAK_MODEL
+    from .safety import CONF_TRANSPORT, LEGACY, RELIABLE, SafetyFile, binding
+
+    mode = entry.options.get(CONF_TRANSPORT, LEGACY)
+    try:
+        if mode not in (LEGACY, RELIABLE):
+            raise ValueError
+        owner = binding(bridge_url, entry.data) if mode == RELIABLE else None
+    except ValueError:
+        raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="bridge_configuration") from None
+    leak_store = SafetyFile(
+        Path(hass.config.path(".storage", f"{DOMAIN}.leaks.{entry.entry_id}")),
+        hass.async_add_executor_job, write_utf8_file_atomic,
+    )
+    try:
+        leak_journal = await leak_store.async_load(
+            owner, [device["did"] for device in monitored_devices if device.get("model") == LEAK_MODEL],
+        )
+    except Exception:  # noqa: BLE001 - do not start any platform with unverifiable incident state
+        raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="bridge_storage") from None
 
     camera_coordinators = _setup_device_state_coordinators(hass, api, cameras, "camera-state", G3_STATE_SPECS)
     g2h_pro_coordinators = _setup_device_state_coordinators(
@@ -841,7 +861,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator for group in (child_coordinators, a100_pro_coordinators)
         for coordinator in group.values() if getattr(coordinator, "independent_polling", False)
     ]
-    poller = GroupedPoller(api, monitored, entry.options, start_reauth=lambda: entry.async_start_reauth(hass))
+    for coordinator in monitored:
+        if coordinator.leak_journal is not None:
+            leak_journal.listen(coordinator.subject_id, coordinator.async_update_listeners)
+    poller = GroupedPoller(
+        api, monitored, entry.options, start_reauth=lambda: entry.async_start_reauth(hass), journal=leak_journal,
+    )
     entry_data = {
         "api": api,
         "usage": usage,
@@ -991,13 +1016,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         child_resource_specs,
         child_polling_dids,
         active_subscriptions,
-        usage=usage,
+        usage=usage, journal=leak_journal, owner=owner, poller=poller,
     )
 
     entry_data["bridge_manager"] = bridge_manager
     if hubs_m1s:
-        from pathlib import Path
-
         from .scene_notifications import SceneNotifications
         from .scene_registry import SceneRegistry, registry_scope
 

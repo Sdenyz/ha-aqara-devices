@@ -744,6 +744,21 @@ class SceneNotificationTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.play(HUB, BUILTIN)
         self.api.run_notification_scene.assert_awaited_once()
 
+    async def test_delivery_interruption_rechecks_scene_and_direct_before_send(self):
+        await self.prepare()
+        guard = self.engine.direct_guard(HUB)
+
+        def run(*args, **kwargs):
+            self.bridge.delivery_blocked = True
+            return self.api.run(*args, **kwargs)
+
+        self.api.run_notification_scene.side_effect = run
+        await self.assert_error("notification_delivery", self.engine.play(HUB, BUILTIN))
+        self.assertFalse(self.api.run_ids)
+        self.assertEqual(self.engine.diagnostics()["safety_states"], {"delivery_recovery": 1})
+        with self.assertRaises(notifications.SceneNotificationError):
+            guard()
+
     async def test_wet_then_dry_during_provider_wait_discards_notification(self):
         await self.prepare()
 

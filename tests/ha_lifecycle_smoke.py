@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 from inspect import signature
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -78,6 +79,11 @@ async def grouped_fixture(requested):
     }
 
 
+async def deliver_legacy(runtime, events):
+    """Exercise the real dispatch and commit barrier, including listener refresh."""
+    await runtime["bridge_manager"]._dispatch_sse_event("batch", [json.dumps({"events": events})])
+
+
 async def until(condition):
     async with asyncio.timeout(20):
         while not condition():
@@ -148,6 +154,13 @@ async def main():
             if entry.state is ConfigEntryState.NOT_LOADED:
                 assert await hass.config_entries.async_setup(entry.entry_id)
             assert entry.state is ConfigEntryState.LOADED, (entry.state, getattr(entry, "reason", None))
+            flow = await hass.config_entries.options.async_init(entry.entry_id)
+            assert "bridge_transport" in flow["menu_options"]
+            form = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"next_step_id": "bridge_transport"},
+            )
+            assert form["data_schema"]({})["bridge_transport"] == "legacy"
+            hass.config_entries.options.async_abort(flow["flow_id"])
             registry = device_registry.async_get(hass)
             entries = entity_registry.async_get(hass)
             registered = device_registry.async_entries_for_config_entry(registry, entry.entry_id)
@@ -194,7 +207,7 @@ async def main():
             records.get_device_states.assert_not_awaited()
             records.create_notification_scene.assert_not_awaited()
             records.run_notification_scene.assert_not_awaited()
-            runtime["bridge_manager"]._apply_events("batch", [
+            await deliver_legacy(runtime, [
                 {"subjectId": "fixture-leak-0", "resourceId": "3.1.85",
                  "value": 1, "time": time.time_ns() // 1_000_000, "msgId": "fixture-bridge-message"},
             ])
@@ -222,7 +235,7 @@ async def main():
                 raise AssertionError("Notification was allowed with an unresolved leak")
 
             timestamp = time.time_ns() // 1_000_000 + 2
-            runtime["bridge_manager"]._apply_events("batch", [
+            await deliver_legacy(runtime, [
                 {"subjectId": f"fixture-leak-{index}", "resourceId": "3.1.85", "value": 0,
                  "time": timestamp, "msgId": f"fixture-dry-{index}"}
                 for index in range(8)
@@ -253,7 +266,7 @@ async def main():
             )
             assert prepared["scene"]["ownership"] == "owned"
             assert records.query_scene_detail.await_count == 2
-            runtime["bridge_manager"]._apply_events("batch", [
+            await deliver_legacy(runtime, [
                 {"subjectId": "fixture-leak-0", "resourceId": "3.1.85", "value": 1,
                  "time": max(timestamp + 1, time.time_ns() // 1_000_000), "msgId": "fixture-leak-before-restart"},
             ])
@@ -289,7 +302,12 @@ async def main():
             assert restored_scenes["AL.fixture-doorbell"]["ownership"] == "adopted"
             assert restored_scenes["AL.fixture-pending-delete"]["state"] == "pending_delete"
             assert legacy_document["records"][2] in json.loads(legacy_path.read_bytes())["records"]
-            await restarted.async_stop(force=True)
+            if classes := os.environ.get("HA08_BRIDGE_CLASSES"):
+                from bridge_wire_smoke import verify
+
+                await verify(classes, directory, integration, restarted, persisted, context, alert_id, until, records)
+            else:
+                await restarted.async_stop(force=True)
             records.res_write.assert_not_awaited()
             records.create_notification_scene.assert_awaited_once()
             records.run_notification_scene.assert_awaited_once()

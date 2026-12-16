@@ -45,6 +45,7 @@ _SAFETY_STATES = {
     "notification_safety_initializing": "initializing",
     "notification_safety_bridge_disconnected": "bridge_disconnected",
     "notification_safety_unknown": "missing_reliable_leak_observation",
+    "notification_delivery": "delivery_recovery",
     "notification_wet": "active_leak",
     "notification_unresolved_leak": "unresolved_leak",
     "notification_alarm_reported": "recent_native_alarm",
@@ -64,6 +65,7 @@ _MESSAGES = {
     "notification_safety_initializing": "Aqara Bridge is initializing. Wait for leak monitoring to become ready before sending a new notification.",
     "notification_safety_bridge_disconnected": "Aqara Bridge is disconnected or unhealthy. The notification was blocked.",
     "notification_safety_unknown": "Aqara Bridge is connected, but at least one leak sensor lacks a reliable observation. The notification was blocked.",
+    "notification_delivery": "Check Bridge delivery, storage and leak recovery in diagnostics before playback.",
     "notification_safety_changed": "Aqara leak safety changed during this request. The notification was discarded.",
     "notification_alarm_reported": "The M1S recently reported active Alarm status. The notification was blocked.",
     "scene_registry_unavailable": "The notification scene registry could not be verified or saved for this Aqara account.",
@@ -184,6 +186,8 @@ class SceneNotifications:
             if self._bridge.safety_connection_initializing:
                 raise SceneNotificationError("notification_safety_initializing")
             raise SceneNotificationError("notification_safety_bridge_disconnected")
+        if getattr(self._bridge, "delivery_blocked", False):
+            raise SceneNotificationError("notification_delivery")
         if any(
             coordinator is None
             or not self._bridge.has_active_subscription(did, LEAK_STATUS)
@@ -201,6 +205,17 @@ class SceneNotifications:
             if reported_at is not None and datetime.now(UTC).timestamp() * 1000 - reported_at <= IDLE_VALIDITY_MS:
                 raise SceneNotificationError("notification_alarm_reported")
         return connected_since, tuple(self._journal.wet_revision(did) for did in leaks)
+
+    def direct_guard(self, hub_id):
+        """Apply the same safety evidence to the experimental direct action."""
+        hub = self._hubs[hub_id]
+        safety = self._safety(hub)
+
+        def guard():
+            if self._closed or self._safety(hub) != safety:
+                raise SceneNotificationError("notification_safety_changed")
+
+        return guard
 
     def _check_dispatch(self, hub, sound: NotificationSound, safety: tuple) -> None:
         self._require_enabled(hub, sound)

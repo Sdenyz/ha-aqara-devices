@@ -167,3 +167,30 @@ discover_scenes:
       description: Optionally request details for a scene returned by the list.
       selector:
         text:
+
+recover_bridge:
+  name: Review Bridge recovery
+  description: Direct administrator action. Verify the account and history before enrollment. Check all sensors physically before acknowledging a gap and resolving incidents.
+  fields:
+    config_entry_id:
+      name: Aqara entry
+      required: true
+      selector:
+        config_entry:
+          integration: ha_aqara_devices
+    operation:
+      name: Recovery decision
+      required: true
+      selector:
+        select:
+          translation_key: bridge_recovery
+          options:
+            - accept_retention
+            - reenroll
+            - acknowledge
+    confirm:
+      name: I verified the conditions for this decision
+      required: true
+      default: false
+      selector:
+        boolean:

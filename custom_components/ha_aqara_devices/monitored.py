@@ -33,6 +33,9 @@ class MonitoredCoordinator(DataUpdateCoordinator):
         self._specs = {spec["resource_id"]: spec for spec in specs}
         self.model = specs[0]["model"]
         self.leak_journal = leak_journal if self.model == LEAK_MODEL else None
+        self.dry_poll_started: datetime | None = None
+        self._poll_started: datetime | None = None
+        self._poll_wet_revision = 0
         self.poller = None
         self._poll_lock = asyncio.Lock()
         self._push_revisions: dict[str, object] = {}
@@ -96,7 +99,10 @@ class MonitoredCoordinator(DataUpdateCoordinator):
         bounds = spec.get("value_bounds")
         return parse_monitoring_value(observation.value, bounds) if bounds is not None else observation.value
 
-    def record_push(self, resource_id: str, value: Any, timestamp: Any, message_id: Any = None) -> bool:
+    def record_push(
+        self, resource_id: str, value: Any, timestamp: Any, message_id: Any = None,
+        *, historical: bool = False, reliable: bool = False, receipt: str | None = None,
+    ) -> bool:
         observation = ResourceObservation(
             self.subject_id, resource_id, value, timestamp, datetime.now(UTC), ObservationSource.PUSH,
         )
@@ -106,12 +112,25 @@ class MonitoredCoordinator(DataUpdateCoordinator):
             if identity in self._seen_push_reports:
                 return False
         decoded = self._decode(observation)
-        if decoded is None or not self._ordered(observation):
+        if decoded is None:
             return False
-        if resource_id == LEAK_STATUS and self.leak_journal is not None and not self.leak_journal.observe(
-            self.subject_id, decoded, observation.timestamp_ms,
-        ):
+        leak = resource_id == LEAK_STATUS and self.leak_journal is not None
+        if leak and decoded == 1:
+            self.dry_poll_started = None
+            # A late occurrence can change the incident without changing moisture.
+            latest = self._watermarks.get(resource_id, 0)
+            self.leak_journal.observe(
+                self.subject_id, 1, observation.timestamp_ms, receipt=receipt,
+                historical=historical or bool(latest and (observation.timestamp_ms or 0) < latest),
+            )
+        if not self._ordered(observation):
             return False
+        if leak and decoded == 0:
+            cleared = self.leak_journal.observe(
+                self.subject_id, 0, observation.timestamp_ms, historical=historical,
+            )
+            if not cleared and (not reliable or observation.timestamp_ms is None):
+                return False
         if identity is not None:
             self._seen_push_reports[identity] = None
             if len(self._seen_push_reports) > 256:
@@ -122,8 +141,17 @@ class MonitoredCoordinator(DataUpdateCoordinator):
         return True
 
     def begin_poll(self) -> dict[str, object]:
-        self.last_cloud_attempt = datetime.now(UTC).isoformat()
+        if self.leak_journal is not None:
+            self.dry_poll_started = None
+            self._poll_wet_revision = self.leak_journal.wet_revision(self.subject_id)
+        self._poll_started = datetime.now(UTC)
+        self.last_cloud_attempt = self._poll_started.isoformat()
         return self._push_revisions.copy()
+
+    def _confirm_dry_poll(self):
+        # A poll started before a late wet cannot reconcile that occurrence.
+        if self._poll_wet_revision == self.leak_journal.wet_revision(self.subject_id):
+            self.dry_poll_started = self._poll_started
 
     def _merge_poll(
         self, requested: tuple[str, ...], observations: dict[str, ResourceObservation],
@@ -139,11 +167,20 @@ class MonitoredCoordinator(DataUpdateCoordinator):
                 self._last_poll_missing[resource_id] = received
                 continue
             usable += 1
+            leak = self.leak_journal is not None and resource_id == LEAK_STATUS
+            if leak and decoded == 1:
+                self.dry_poll_started = None
+                self.leak_journal.observe(
+                    self.subject_id, 1, observation.timestamp_ms, poll=True,
+                    historical=not self._ordered(observation),
+                )
             if not self._ordered(observation):
                 current = self.latest_observation(resource_id)
                 if current is not None and observation.timestamp_ms is not None and (
                     current.timestamp_ms == observation.timestamp_ms and self._decode(current) == decoded
                 ):
+                    if leak and decoded == 0:
+                        self._confirm_dry_poll()
                     self._last_poll_agreement[resource_id] = (current, observation.received_at)
                     self._last_poll_missing.pop(resource_id, None)
                 continue
@@ -151,13 +188,14 @@ class MonitoredCoordinator(DataUpdateCoordinator):
                 push_time = self._observations[resource_id].timestamp_ms
                 if push_time is None or (observation.timestamp_ms or 0) <= push_time:
                     continue
-            if self.leak_journal is not None and resource_id == LEAK_STATUS:
-                if decoded == 0 and self.leak_journal.unresolved(self.subject_id):
-                    continue
-                if decoded == 1 and not self.leak_journal.observe(
-                    self.subject_id, 1, observation.timestamp_ms,
+            if leak and decoded == 0:
+                # Timed dry can reconcile moisture but never closes an incident.
+                if self.leak_journal.unresolved(self.subject_id) and (
+                    observation.timestamp_ms is None or not self.leak_journal.needs_review(self.subject_id)
                 ):
                     continue
+                if observation.timestamp_ms is not None:
+                    self._confirm_dry_poll()
             values[self._specs[resource_id].get("state_key", resource_id)] = decoded
             self._remember(observation)
             self._last_poll_missing.pop(resource_id, None)
