@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -38,6 +39,9 @@ from .bridge_specs import (
 from .const import A100_PRO_MODEL, FP2_MODEL, FP300_MODEL
 from .events import A100_PRO_LIVE_DOOR_EVENT_KEY
 from .sensors import A100_PRO_DOOR_EVENT
+from .reliable import ReliableTransport
+from .reliable_protocol import Checkpoint
+from .safety import LEGACY, RELIABLE, digest
 
 _LOGGER = logging.getLogger(__name__)
 _EVENT_DEDUP_CACHE_SIZE = 256
@@ -87,11 +91,18 @@ class AqaraBridgePushManager:
         subscriptions: list[dict[str, Any]],
         *,
         usage=None,
+        journal=None,
+        owner=None,
+        poller=None,
     ) -> None:
         self._hass = hass
         self._session = session
         self._api = api
         self._usage = usage
+        self._journal = journal
+        self._poller = poller
+        self._reliable = ReliableTransport(self, journal, owner, poller) if owner else None
+        self._next_fallback = 0.0
         self._bridge_url = bridge_url.rstrip("/")
         self._bridge_token = bridge_token
         self._camera_coordinators = camera_coordinators
@@ -204,12 +215,15 @@ class AqaraBridgePushManager:
             return
 
         interval = timedelta(seconds=BRIDGE_SANITY_INTERVAL_SECONDS)
+        refresh = not connected and (not getattr(self, "_reliable", None) or time.monotonic() >= self._next_fallback)
+        if refresh:
+            self._next_fallback = time.monotonic() + BRIDGE_SANITY_INTERVAL_SECONDS
         for coordinator in self._all_coordinators():
             if getattr(coordinator, "independent_polling", False):
                 continue
             was_disabled = coordinator.update_interval is None
             coordinator.update_interval = None if connected else interval
-            if not connected and was_disabled:
+            if refresh and was_disabled:
                 self._hass.async_create_task(coordinator.async_request_refresh())
         for coordinator in self._a100_pro_coordinators.values():
             if not getattr(coordinator, "independent_polling", False):
@@ -230,6 +244,15 @@ class AqaraBridgePushManager:
 
     async def async_start(self) -> None:
         if self._started:
+            return
+
+        if self._reliable:
+            self._stop_event.clear()
+            self._set_sse_connected(False)
+            self._listen_task = self._hass.async_create_background_task(
+                self._reliable.run(), "Aqara reliable SSE listener",
+            )
+            self._started = True
             return
 
         if not self._subscriptions:
@@ -462,10 +485,130 @@ class AqaraBridgePushManager:
             return
 
         self._last_stream_event = datetime.now(UTC).isoformat()
-        self._apply_events(payload_type, events)
+        if (journal := getattr(self, "_journal", None)) is None:
+            self._apply_events(payload_type, events)
+            return
+        async with journal.transaction():
+            if journal.delivery.reason or journal.failed:
+                events = [event for event in events if isinstance(event, dict) and (
+                    event.get("resourceId") == LEAK_STATUS or not self._is_event_occurrence(event)
+                )]
+            self._apply_events(payload_type, events)
+            await journal.commit()
+
+    def is_leak(self, event):
+        did = event["subjectId"]
+        return event["resourceId"] == LEAK_STATUS and (
+            self._child_devices.get(did, {}).get("model") == LEAK_MODEL or did in self._journal.delivery.sensors
+        )
+
+    def apply_reliable_state(self, row, *, historical):
+        event = row["event"]
+        did = event["subjectId"]
+        receipt = None
+        if self.is_leak(event):
+            point = Checkpoint.parse(row["checkpoint"])
+            receipt = digest([point.stream, point.cursor, point.witness])
+            if did not in self._leaks():
+                if event["value"] in ("1", 1):
+                    self._journal.observe(did, 1, event["time"], historical=True, receipt=receipt)
+                return
+        # Occurrence identity belongs to the journal. A source ID can span siblings.
+        self._apply_events("historical" if historical else "reliable", [{**event, "msgId": None, "_receipt": receipt}])
+
+    def _leaks(self):
+        return {
+            did: coordinator for did, coordinator in self._child_coordinators.items()
+            if getattr(coordinator, "leak_journal", None) is not None
+        }
+
+    def _reconciled(self, *, require_poll=True):
+        since = self._reliable.ready_since if self._reliable else self.safety_connection_started
+        leaks = self._leaks()
+        if not since or not (set(self._journal.delivery.sensors) | self._journal.incidents) <= leaks.keys():
+            return False
+        for did, coordinator in leaks.items():
+            started = coordinator.dry_poll_started
+            if (not self.has_active_subscription(did, LEAK_STATUS)
+                    or not coordinator.observation_reliable(LEAK_STATUS, since)
+                    or parse_monitoring_value(coordinator.latest_observation(LEAK_STATUS).value, (0, 1)) != 0
+                    or (require_poll and (not started or started < since
+                        or started.timestamp() * 1000 <= self._journal.last_wet(did)))):
+                return False
+        return True
+
+    @property
+    def delivery_blocked(self):
+        journal = self._journal
+        if journal is None:
+            return False
+        if journal.blocked or journal.incidents:
+            return True
+        return bool(self._reliable and (not self._reliable.caught_up or not self._reconciled(require_poll=False)))
+
+    async def recover(self, operation):
+        """Only called by the authenticated, direct admin action."""
+        journal = self._journal
+        async with journal.transaction():
+            state = journal.delivery
+            if journal.closed or self._stop_event.is_set():
+                return False
+            if journal.failed:
+                await journal.commit()
+                return False
+            if state.pending:
+                if operation != state.pending or not self._reliable:
+                    return False
+                changed = state.reason == "configuration_changed"
+                await journal.commit(replace(
+                    state, owner=self._reliable.owner, previous=state.request_id or state.previous,
+                    checkpoint=None, resume=state.offered, offered=None, decision=operation, processed_at=0,
+                    reason="bootstrap" if changed else "recovery_required",
+                    sensors=tuple(sorted(self._leaks() if changed else set(state.sensors) | set(self._leaks()))),
+                ))
+                self._reliable.wake.set()
+                return True
+            if (operation != "acknowledge" or not (state.reason or journal.incidents)
+                    or not self.safety_connection_started or (self._reliable and not self._reliable.caught_up)
+                    or not self._reconciled()):
+                self._poller.request_reconciliation()
+                return False
+            journal.acknowledge()
+            await journal.commit(replace(state, reason=None))
+            return True
+
+    def _delivery_diagnostics(self):
+        journal = getattr(self, "_journal", None)
+        reliable = getattr(self, "_reliable", None)
+        mode = RELIABLE if reliable else LEGACY
+        result = {
+            "configured_transport": mode,
+            "effective_transport": mode if self._sse_connected else "disconnected",
+            "legacy_degraded": not reliable,
+        }
+        if journal:
+            state = journal.delivery
+            values = [
+                parse_monitoring_value(row.value, (0, 1)) if (row := c.latest_observation(LEAK_STATUS)) else None
+                for c in self._leaks().values()
+            ]
+            result.update({
+                "current_leaks": {"wet": values.count(1), "dry": values.count(0), "unknown": values.count(None)},
+                "unresolved_incidents": len(journal.incidents), "wet_observations": journal.wet_count,
+                "delivery_uncertain": bool(state.reason), "recovery_reason": state.reason,
+                "missing_enrolled_sensors": len(set(state.sensors) - self._leaks().keys()),
+                "gap_detections": state.gaps, "persistence_failure": journal.failed,
+                "safety_blocked": self.delivery_blocked, "reconciled": self._reconciled(),
+                "required_action": state.pending or ("acknowledge" if state.reason or journal.incidents else None),
+                "last_processed_at_ms": state.processed_at or None,
+            })
+        if reliable:
+            result.update(reliable.diagnostics())
+        return result
 
     def diagnostics(self) -> dict[str, Any]:
         return {
+            **self._delivery_diagnostics(),
             "sse_connected": self._sse_connected,
             "subscription_count": len(self._subscriptions),
             "subscriptions_accepted": self._subscribed,
@@ -484,6 +627,8 @@ class AqaraBridgePushManager:
     @property
     def safety_connection_started(self) -> datetime | None:
         if self._sse_connected and self._bridge_health_ok:
+            if self._reliable and self._reliable.ready_since:
+                return self._reliable.ready_since
             return self._connected_since
         return None
 
@@ -643,7 +788,7 @@ class AqaraBridgePushManager:
 
         if did in self._a100_pro_locks:
             if (
-                payload_type == "batch"
+                payload_type in ("batch", "live_effect")
                 and resource_id == A100_PRO_DOOR_EVENT["api"]
                 and self._a100_pro_locks[did].get("model") == A100_PRO_MODEL
             ):
@@ -691,7 +836,11 @@ class AqaraBridgePushManager:
                 if payload_type == "snapshot":
                     return
                 coordinator = self._child_coordinators.get(did)
-                if coordinator is None or not coordinator.record_push(resource_id, payload.get("value"), payload.get("time"), payload.get("msgId")):
+                if coordinator is None or not coordinator.record_push(
+                    resource_id, payload.get("value"), payload.get("time"), payload.get("msgId"),
+                    historical=payload_type == "historical", reliable=payload_type in ("historical", "reliable"),
+                    receipt=payload.get("_receipt") if payload_type in ("historical", "reliable") else None,
+                ):
                     return
             self._handle_shared_device_message(
                 payload_type,
@@ -745,6 +894,10 @@ class AqaraBridgePushManager:
         if timestamp < self._monitoring_event_times.get(key, 0):
             return
         coordinator = self._a100_pro_coordinators.get(did)
+        if getattr(self, "_reliable", None) and getattr(coordinator, "independent_polling", False):
+            current = coordinator.latest_observation(resource_id)
+            if current is not None and timestamp < (current.timestamp_ms or 0):
+                return
         if coordinator is None or (event_id := self._event_occurrence_id(payload, did, resource_id)) is None:
             return
         self._monitoring_event_times[key] = timestamp

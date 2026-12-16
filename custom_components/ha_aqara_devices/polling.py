@@ -9,6 +9,7 @@ from time import monotonic
 from .api import AqaraAuthError, ResourceQueryRejected
 from .child_devices import LEAK_MODEL
 from .const import A100_PRO_MODEL, BRIDGE_SANITY_INTERVAL_SECONDS, M1S_CN_MODEL
+from .safety import StorageFailure
 
 _LOGGER = logging.getLogger(__name__)
 CONF_GROUPED_POLLING = "grouped_polling"
@@ -62,8 +63,10 @@ def resource_batches(requested, device_limit: int, resource_limit: int):
 
 
 class GroupedPoller:
-    def __init__(self, api, coordinators, options, *, start_reauth=None):
+    def __init__(self, api, coordinators, options, *, start_reauth=None, journal=None):
         self._api = api
+        self._journal = journal
+        self._recover_after = 0.0
         self._by_subject = {coordinator.subject_id: coordinator for coordinator in coordinators}
         self._options = polling_options(options)
         self._due = dict.fromkeys(self._by_subject, 0.0)
@@ -80,6 +83,15 @@ class GroupedPoller:
         if requested_at < self._due[subject_id]:
             self._due[subject_id] = requested_at
             self._wake.set()
+
+    def request_reconciliation(self):
+        """Coalesce reconnects. The normal cadence also satisfies recovery."""
+        now = monotonic()
+        if now < self._recover_after:
+            return
+        self._recover_after = now + 300
+        for did in self._by_subject:
+            self.request_refresh(did)
 
     async def _read_batch(self, batch):
         try:
@@ -137,14 +149,26 @@ class GroupedPoller:
             result, _ = await self._read_batch({did: fallback_candidates[did]})
             values[did].update(result.get(did, {}))
 
+        if self._journal is None:
+            self._publish(revisions, requested, values)
+        else:
+            async with self._journal.lock:
+                self._publish(revisions, requested, values)
+                try:
+                    await self._journal.commit()
+                except StorageFailure:
+                    # The journal holds the conservative state. Keep polling.
+                    pass
+
+        # Let the next scheduled cycle try the current credentials after reauth.
+        self._auth_failed = False
+
+    def _publish(self, revisions, requested, values):
         for did, before in revisions.items():
             try:
                 self._by_subject[did].apply_poll(requested[did], values[did], before)
             except Exception as err:
                 _LOGGER.warning("Aqara grouped reconciliation failed (%s)", type(err).__name__)
-
-        # Let the next scheduled cycle try the current credentials after reauth.
-        self._auth_failed = False
 
     async def async_run(self) -> None:
         while self._due:

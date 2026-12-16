@@ -546,7 +546,7 @@ class AqaraEngineeringStatus(SensorEntity):
         }
         self._attr_extra_state_attributes = attrs
         checks = (attrs.get("sse_connected"), attrs.get("last_bridge_health_ok"), attrs.get("subscriptions_accepted"), api.last_request_ok)
-        degraded = api.rate_limited or False in checks or any(item["last_cloud_read_ok"] is False for item in monitored)
+        degraded = attrs.get("safety_blocked") or api.rate_limited or False in checks or any(item["last_cloud_read_ok"] is False for item in monitored)
         self._attr_native_value = "degraded" if degraded else "initializing" if None in checks else "ready"
 
 

@@ -10,6 +10,7 @@ from homeassistant.helpers import device_registry as dr
 
 from .const import A100_PRO_MODEL, DOMAIN, M1S_CN_MODEL
 from .notification_scenes import aqara_id
+from .safety import StorageFailure
 from .scene_notifications import SceneNotificationError
 from .scenes import read_scene_metadata
 
@@ -80,6 +81,18 @@ def _resolve_hub(hass: HomeAssistant, device_id: str):
 
 
 def register_actions(hass: HomeAssistant) -> None:
+    async def recover_bridge(call: ServiceCall) -> None:
+        await _require_admin(hass, call)
+        runtime = hass.data.get(DOMAIN, {}).get(call.data["config_entry_id"], {})
+        bridge = runtime.get("bridge_manager")
+        try:
+            if (call.context.parent_id is None and call.data["confirm"] is True and bridge
+                    and await bridge.recover(call.data["operation"])):
+                return
+        except StorageFailure:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="bridge_storage") from None
+        raise HomeAssistantError(translation_domain=DOMAIN, translation_key="bridge_recovery_denied")
+
     async def play_notification(call: ServiceCall) -> dict:
         if call.data["isolated_manual_check"]:
             raise SceneNotificationError("notification_legacy_option")
@@ -104,6 +117,7 @@ def register_actions(hass: HomeAssistant) -> None:
             custom=call.data.get("custom_ringtone"),
             volume=call.data["volume"],
             isolated_check=isolated_check,
+            guard=entry["scene_notifications"].direct_guard(did),
         )
 
     async def manage_notification_scene(call: ServiceCall) -> dict:
@@ -133,6 +147,13 @@ def register_actions(hass: HomeAssistant) -> None:
         entry, did = _resolve_device(hass, call.data["device_id"], {M1S_CN_MODEL, A100_PRO_MODEL})
         return await read_scene_metadata(entry["api"], did, call.data.get("scene_id"))
 
+    hass.services.async_register(
+        DOMAIN, "recover_bridge", recover_bridge, schema=vol.Schema({
+            vol.Required("config_entry_id"): cv.string,
+            vol.Required("operation"): vol.In(("accept_retention", "reenroll", "acknowledge")),
+            vol.Required("confirm"): bool,
+        }),
+    )
     hass.services.async_register(
         DOMAIN, PLAY_NOTIFICATION, play_notification, schema=PLAY_SCHEMA, supports_response=SupportsResponse.OPTIONAL
     )

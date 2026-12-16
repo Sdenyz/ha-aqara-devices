@@ -73,11 +73,30 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         self._selected_actuator: str | None = None
         self._discovered_homekit: dict[str, str] = {}
 
+    if not hasattr(config_entries.OptionsFlow, "config_entry"):
+        # OptionsFlow gained config_entry after Core 2024.6.
+        @property
+        def config_entry(self):
+            return self.hass.config_entries.async_get_entry(self.handler)
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         return self.async_show_menu(step_id="init", menu_options=[
-            "account_bridge", "go2rtc", "camera_streams", "actuators", "grouped_polling", "custom_ringtones",
+            "account_bridge", "bridge_transport", "go2rtc", "camera_streams", "actuators", "grouped_polling", "custom_ringtones",
             "notification_scenes",
         ])
+
+    async def async_step_bridge_transport(self, user_input=None):
+        from .safety import CONF_TRANSPORT, LEGACY, RELIABLE
+
+        options = dict(self.config_entry.options)
+        schema = vol.Schema({
+            vol.Required(CONF_TRANSPORT, default=options.get(CONF_TRANSPORT, LEGACY)):
+                SelectSelector(SelectSelectorConfig(options=[LEGACY, RELIABLE], translation_key=CONF_TRANSPORT)),
+        })
+        if user_input is not None:
+            options.update(schema(user_input))
+            return await self._async_finish_options(options)
+        return self.async_show_form(step_id=CONF_TRANSPORT, data_schema=schema)
 
     async def async_step_notification_scenes(self, user_input: dict[str, Any] | None = None):
         from .notification_scenes import (

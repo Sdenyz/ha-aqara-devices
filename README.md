@@ -10,6 +10,7 @@ Instead of relying only on periodic polling, the integration now uses Aqara Mess
 
 ## Documentation
 
+- [HA08 dev.8 Bridge transport, incident recovery and rollback](docs/ha08-bridge-002.md) · [Design and test evidence](docs/ha08-bridge-002-review.md)
 - [Setup guide](https://darkdragon14.github.io/aqara-rocketmq-bridge/)
 - [Architecture notes](https://darkdragon14.github.io/aqara-rocketmq-bridge/ARCHITECTURE/)
 - [Bridge repository](https://github.com/Darkdragon14/aqara-rocketmq-bridge)

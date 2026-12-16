@@ -469,7 +469,7 @@ class AqaraActuator:
                 raise HomeAssistantError("Aqara Alarm or Music status is historical; isolated manual commissioning is required")
 
     async def play_notification(
-        self, *, ringtone=None, custom=None, volume: int, isolated_check: bool = False
+        self, *, ringtone=None, custom=None, volume: int, isolated_check: bool = False, guard=None
     ) -> dict[str, Any]:
         """Prepare persistent Music parameters, then issue a single unverified start."""
         async with self._lock:
@@ -491,7 +491,7 @@ class AqaraActuator:
             for resource, value in expected.items():
                 if parse_monitoring_value(current[resource].value, (-1, None)) != value:
                     changed[resource] = time.time_ns() // 1_000_000
-                    await self._write(NOTIFICATION_CAPABILITY, {resource: value})
+                    await self._write(NOTIFICATION_CAPABILITY, {resource: value}, before_send=guard)
 
             if changed:
                 observed = await self._read_notification_resources()
@@ -508,7 +508,7 @@ class AqaraActuator:
                         raise HomeAssistantError("Aqara returned cached Music parameters; playback was not requested")
                 self._require_notification_idle(observed, isolated_check)
 
-            await self._write(NOTIFICATION_CAPABILITY, {MUSIC_STATUS: 1})
+            await self._write(NOTIFICATION_CAPABILITY, {MUSIC_STATUS: 1}, before_send=guard)
             return {"outcome": self.command_outcome, "ringtone_id": tone, "one_shot": True}
 
     async def move_curtain(self, capability: str, position: Any = None) -> None:

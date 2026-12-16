@@ -208,6 +208,9 @@ def _import_test_modules():
             importlib.import_module(f"{PACKAGE}.scene_notifications"),
             importlib.import_module(f"{PACKAGE}.scene_registry"),
             importlib.import_module(f"{PACKAGE}.notification_scenes"),
+            importlib.import_module(f"{PACKAGE}.reliable_protocol"),
+            importlib.import_module(f"{PACKAGE}.safety"),
+            importlib.import_module(f"{PACKAGE}.reliable"),
         )
     return modules
 
@@ -237,6 +240,9 @@ def _import_test_modules():
     scene_notifications_module,
     scene_registry_module,
     notification_scenes_module,
+    protocol_module,
+    safety_module,
+    reliable_module,
 ) = _import_test_modules()
 
 

@@ -1,5 +1,17 @@
 {
     "exceptions": {
+        "notification_delivery": {
+            "message": "Check Bridge delivery, storage and leak recovery in diagnostics before playback."
+        },
+        "bridge_storage": {
+            "message": "Cannot verify or save the private incident record. Check disk space and restore a verified backup before retrying."
+        },
+        "bridge_configuration": {
+            "message": "Check the selected transport and the HTTP or HTTPS Bridge URL. Remove credentials, queries and fragments from the URL."
+        },
+        "bridge_recovery_denied": {
+            "message": "Check the required action in diagnostics. Confirm directly as an administrator. Acknowledgment requires a healthy connection, completed replay and a new grouped dry reading for every sensor."
+        },
         "invalid_notification": {
             "message": "Select one catalog tone or configured recording and an integer volume from 0 to 100."
         },
@@ -152,6 +164,13 @@
             "no_actuators": "No supported Aqara actuator was discovered."
         },
         "step": {
+            "bridge_transport": {
+                "title": "Bridge transport",
+                "description": "Use legacy for Bridge 1.1.2. Reliable v2 requires BRIDGE-001. Playback stays blocked during recovery. Review diagnostics and use Review Bridge recovery after checking all sensors.",
+                "data": {
+                    "bridge_transport": "Bridge transport"
+                }
+            },
             "notification_scenes": {
                 "title": "M1S notification scenes",
                 "description": "The limit applies to this account's registry. Set the interval to zero for validation on every run.",
@@ -189,6 +208,7 @@
                 "title": "Aqara Devices",
                 "description": "Choose which Aqara settings you want to update.",
                 "menu_options": {
+                    "bridge_transport": "Bridge transport",
                     "notification_scenes": "M1S notification scenes",
                     "grouped_polling": "Grouped polling",
                     "custom_ringtones": "Installed M1S ringtones",
@@ -928,6 +948,21 @@
         }
     },
     "services": {
+        "recover_bridge": {
+            "name": "Review Bridge recovery",
+            "description": "Direct administrator action. Verify the account and history before enrollment. Physically check every sensor before acknowledging a gap and resolving all incidents for this entry.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Aqara entry"
+                },
+                "operation": {
+                    "name": "Recovery decision"
+                },
+                "confirm": {
+                    "name": "I verified the conditions for this decision"
+                }
+            }
+        },
         "manage_notification_scene": {
             "name": "Manage M1S notification scenes",
             "description": "As an administrator, list, prepare, adopt or remove notification scene registrations.",
@@ -1022,6 +1057,19 @@
         }
     },
     "selector": {
+        "bridge_transport": {
+            "options": {
+                "legacy": "Legacy (latest values only)",
+                "v2": "Reliable v2 (journal and replay)"
+            }
+        },
+        "bridge_recovery": {
+            "options": {
+                "accept_retention": "Accept missing history and replay remaining rows",
+                "reenroll": "Re-enroll after checking the endpoint and backup history",
+                "acknowledge": "Confirm all sensors are dry and resolve incidents and coverage warnings"
+            }
+        },
         "m1s_scene_operation": {
             "options": {
                 "list": "List registrations",
